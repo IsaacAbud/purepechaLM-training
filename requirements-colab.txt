@@ -1,0 +1,14 @@
+# Training API versions based on the upstream Gemma 3 notebook, checked 2026-11-29.
+# CUDA / torch / triton / xformers are resolved against the Colab runtime.
+unsloth==2026.11.12
+unsloth_zoo==2026.11.12
+transformers==4.57.6
+trl==0.22.2
+datasets==4.3.0
+peft==0.18.0
+accelerate==1.16.0
+bitsandbytes==0.50.2
+sacrebleu==2.5.1
+sentencepiece>=0.2.0
+protobuf
+gdown==5.2.0

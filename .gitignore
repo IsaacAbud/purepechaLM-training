@@ -1,0 +1,12 @@
+__pycache__/
+.pytest_cache/
+.venv/
+.ipynb_checkpoints/
+.local/
+data/
+outputs/
+runs/
+*.pyc
+.env
+.env.*
+!*.example
