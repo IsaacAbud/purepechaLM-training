@@ -49,8 +49,10 @@ Posiciones del archivo (contadas desde 1): fold 0 = **1–1,439**; fold 1 =
 **1,440–2,878**; fold 2 = **2,879–4,317**; fold 3 = **4,318–5,755**;
 fold 4 = **5,756–7,193**.
 
-El notebook utiliza el nombre de experimento `translategemma4b_qlora_cv5_template_v3`
-para guardar esta división sin mezclarla con resultados de la versión anterior.
+El notebook utiliza el nombre de experimento `translategemma4b_qlora_cv5_template_v4`
+para guardar el código corregido sin mezclarlo con resultados de versiones anteriores.
+Esta versión guarda los tipos de PyTorch de la configuración de cuantización como
+nombres de texto en `environment.json`; conserva los valores booleanos y numéricos.
 
 Ambas direcciones se crean **después de la división** y permanecen juntas. Cada fila
 es validación una vez y entrenamiento cuatro veces. El manifiesto guarda la asignación

@@ -16,6 +16,19 @@ from cv_data import (DIRECTIONS, PROMPT_VERSION, digest, examples, read_jsonl, r
 from cv_template import install_template, load_template
 
 
+def quantization_metadata(config):
+    """Copy quantization settings to JSON, retaining dtype names and native scalars."""
+    import torch
+
+    def encode_dtype(value):
+        if isinstance(value, torch.dtype):
+            return str(value)
+        raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+    settings = config.to_dict() if hasattr(config, "to_dict") else config
+    return json.loads(json.dumps(settings, default=encode_dtype, allow_nan=False))
+
+
 def run(config_path, fold):
     # Unsloth must be imported BEFORE transformers, peft and trl.
     from unsloth import FastModel
@@ -91,8 +104,7 @@ def run(config_path, fold):
         token_ids = tokenizer.encode(token, add_special_tokens=False)
         if len(token_ids) != 1 or token_ids[0] == tokenizer.unk_token_id:
             raise ValueError(f"Token de control desconocido: {token}")
-    quantization = getattr(model.config, "quantization_config", {})
-    quantization = quantization.to_dict() if hasattr(quantization, "to_dict") else quantization
+    quantization = quantization_metadata(getattr(model.config, "quantization_config", {}))
     if not quantization.get("load_in_4bit", quantization.get("_load_in_4bit", False)):
         raise RuntimeError("El modelo no se cargó en 4 bits.")
     if quantization.get("bnb_4bit_quant_type") != "nf4" or not quantization.get("bnb_4bit_use_double_quant"):

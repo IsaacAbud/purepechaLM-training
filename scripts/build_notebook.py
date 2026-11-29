@@ -115,7 +115,7 @@ def build():
     add("code", """
     DATASET_PATH = Path('/content/drive/MyDrive/Purepecha-LM/master.jsonl')
     OUTPUT_BASE = Path('/content/drive/MyDrive/purepechaLM-training')
-    EXPERIMENT_NAME = 'translategemma4b_qlora_cv5_template_v3'
+    EXPERIMENT_NAME = 'translategemma4b_qlora_cv5_template_v4'
     SMOKE_TEST = True
     RUN_FOLDS = [0, 1, 2, 3, 4]
     SEED = 3407  # Solo entrenamiento; no se usa para dividir los folds.
