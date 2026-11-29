@@ -66,9 +66,9 @@ def test_source_metadata_never_changes_assignment(tmp_path):
     assert before == after
 
 
-def test_directions_and_control_tokens():
+def test_directions_and_control_tokens(template_tokenizer):
     row = {"row_index": 0, "pair_id": "a", "es": "Buenos días", "pu": "Ná eránts'ki"}
-    forward, reverse = list(examples([row]))
+    forward, reverse = list(examples([row], template_tokenizer))
     assert forward["direction"] == "es-pu" and forward["reference"] == row["pu"]
     assert reverse["direction"] == "pu-es" and reverse["reference"] == row["es"]
     assert forward["prompt"].startswith("<bos><start_of_turn>user\n")
@@ -77,13 +77,17 @@ def test_directions_and_control_tokens():
     assert forward["completion"] == row["pu"] + "<end_of_turn>\n"
     assert forward["prompt"] != reverse["prompt"]
     with pytest.raises(ValueError):
-        prompt_for("hola", "unsupported")
+        prompt_for("hola", "unsupported", template_tokenizer)
 
 
 class CharacterTokenizer:
     def encode(self, text, add_special_tokens=False):
         assert add_special_tokens is False
         return [ord(c) for c in text]
+
+    def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+        return {"input_ids": self.encode(text, add_special_tokens),
+                "offset_mapping": [(i, i + 1) for i in range(len(text))]}
 
 
 def test_prompt_is_masked_response_is_supervised_and_overlength_stops():
@@ -181,5 +185,5 @@ def test_notebook_embeds_exact_scripts_and_has_no_execution_outputs():
             compile(body, first, "exec")
         else:
             compile(source, "notebook-cell", "exec")
-    for name in ("cv_data.py", "train_fold.py", "translate.py"):
+    for name in ("cv_data.py", "cv_template.py", "train_fold.py", "translate.py"):
         assert embedded[name] == (root / "scripts" / name).read_text(encoding="utf-8")

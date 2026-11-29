@@ -49,7 +49,7 @@ Posiciones del archivo (contadas desde 1): fold 0 = **1–1,439**; fold 1 =
 **1,440–2,878**; fold 2 = **2,879–4,317**; fold 3 = **4,318–5,755**;
 fold 4 = **5,756–7,193**.
 
-El notebook utiliza el nombre de experimento `translategemma4b_qlora_cv5_consecutive_v2`
+El notebook utiliza el nombre de experimento `translategemma4b_qlora_cv5_template_v3`
 para guardar esta división sin mezclarla con resultados de la versión anterior.
 
 Ambas direcciones se crean **después de la división** y permanecen juntas. Cada fila
@@ -82,11 +82,26 @@ la pérdida solo sobre la respuesta. Se detiene ante traducciones vacías, token
 control en los datos, secuencias demasiado largas o métricas no finitas. No se truncan
 ni eliminan ejemplos silenciosamente.
 
-La plantilla oficial de TranslateGemma valida los idiomas y no incluye purépecha.
-Se usa una **adaptación experimental explícita** del prompt con los tokens de Gemma 3,
-sin presentar purépecha como otro idioma admitido. `scripts/cv_data.py::prompt_for`
-define el formato para entrenar e inferir. Los adaptadores guardan ese código y
-`translate.py`; no uses su plantilla oficial sin adaptar para traducir purépecha.
+Se descarga la **plantilla original de Google en la revisión SHA fijada** y se extiende
+solo su diccionario de idiomas con `pu` → `Purépecha`. Se comprueba previamente que
+`pu` no esté ocupado. Si ya identifica otro idioma, se usa `x-purepecha`; si ambos están
+ocupados, se detiene sin sobrescribir entradas. El código elegido se registra en la
+configuración y en el adaptador. Es un identificador del proyecto, no una afirmación de
+soporte lingüístico previo del modelo.
+
+La descarga autenticada ocurre en Colab mediante `HF_TOKEN`; no se toma la plantilla
+de un modelo derivado ni se sustituye por una plantilla genérica. Si cambia su estructura
+y no se reconoce su diccionario, el experimento se detiene. Se guardan la plantilla
+original, la extendida, su procedencia y sus hashes en `template/`.
+
+Entrenamiento, evaluación e inferencia usan `apply_chat_template` con los mensajes
+estructurados de TranslateGemma y la misma plantilla extendida. Las instrucciones,
+los delimitadores y la estructura originales permanecen intactos para los idiomas
+existentes. Se respeta también el tratamiento de espacios definido por la plantilla.
+El tokenizer y processor se guardan con `chat_template.jinja` en cada adaptador para
+poder recargarla. `translate.py` verifica su hash y utiliza el identificador guardado.
+No se añaden tokens al vocabulario. La capacidad de traducir purépecha depende del
+fine-tuning y debe evaluarse; extender la plantilla no garantiza mejoras de calidad.
 
 Se registra pérdida de validación por época y se evalúa la última época prefijada,
 sin early stopping ni selección del mejor checkpoint con el fold externo. Se generan
@@ -107,6 +122,7 @@ MyDrive/purepechaLM-training/<experimento>/
   config.json                     # Configuración y SHA del modelo; sin secretos
   data/manifest.json              # Hash, tamaños y auditoría
   data/pairs.jsonl                # Todas las filas con índice y fold
+  template/                      # Original de Google, extensión y metadatos con hashes
   fold_0/ … fold_4/
     split.json                    # Índices exactos de train y validación
     identity.json                 # Hash de configuración y código
@@ -134,7 +150,7 @@ Los checkpoints se escriben directamente en Drive para sobrevivir a un reinicio.
 ## Desarrollo local
 
 ```powershell
-python -m pip install pytest sacrebleu==2.5.1
+python -m pip install pytest jinja2 sacrebleu==2.5.1
 python scripts/build_notebook.py
 python -m pytest -q
 python scripts/cv_data.py RUTA_AL_MASTER_JSONL .local/folds
@@ -143,6 +159,8 @@ python scripts/cv_data.py RUTA_AL_MASTER_JSONL .local/folds
 El generador incorpora los scripts fuente al notebook. Las pruebas de CPU cubren
 división simétrica, conservación de filas, independencia de procedencia, direcciones,
 duplicados, máscara de pérdida, cobertura de predicciones y sincronización del notebook.
+También comprueban colisiones de códigos, conservación del formato de idiomas existentes
+y persistencia de la plantilla extendida.
 El entrenamiento real, las dependencias CUDA y la VRAM deben verificarse con la prueba
 corta en Colab T4.
 

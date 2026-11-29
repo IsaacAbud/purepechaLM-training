@@ -115,7 +115,7 @@ def build():
     add("code", """
     DATASET_PATH = Path('/content/drive/MyDrive/master.jsonl')
     OUTPUT_BASE = Path('/content/drive/MyDrive/purepechaLM-training')
-    EXPERIMENT_NAME = 'translategemma4b_qlora_cv5_consecutive_v2'
+    EXPERIMENT_NAME = 'translategemma4b_qlora_cv5_template_v3'
     SMOKE_TEST = True
     RUN_FOLDS = [0, 1, 2, 3, 4]
     SEED = 3407  # Solo entrenamiento; no se usa para dividir los folds.
@@ -163,7 +163,7 @@ def build():
     Estas celdas materializan los scripts en `/content/purepecha_cv`. Están incluidos
     en el notebook para poder ejecutarlo antes de publicar el repositorio en GitHub.
     """)
-    for name in ("cv_data.py", "train_fold.py", "translate.py"):
+    for name in ("cv_data.py", "cv_template.py", "train_fold.py", "translate.py"):
         source = (ROOT / "scripts" / name).read_text(encoding="utf-8")
         add("code", "%%writefile /content/purepecha_cv/" + name + "\n" + source)
     add("markdown", """
@@ -197,9 +197,8 @@ def build():
         print(f'{fold:4d} | {n_train:11d} | {n_val:16d} | {2*n_train:16d} | {2*n_val:21d}')
     print('Auditoría de repeticiones (no modifica los datos):')
     print(json.dumps(manifest['duplicates'], ensure_ascii=False, indent=2))
-    print('Vista previa es→pu:')
-    preview = next(cv_data.examples(rows[:1]))
-    print(preview['prompt'] + preview['completion'])
+    print('Primer par (el prompt se renderiza con la plantilla oficial al cargar el tokenizer):')
+    print(rows[0]['es'], '↔', rows[0]['pu'])
     """)
     add("markdown", """
     ## 7. Fijar el checkpoint base y guardar la configuración
@@ -208,10 +207,13 @@ def build():
     para los cinco folds y reanudaciones. Cambiar datos, prompt, código o hiperparámetros
     exige un nombre de experimento nuevo. No se escribe el token en la configuración.
 
-    **Purépecha es una adaptación experimental**: la plantilla oficial de TranslateGemma
-    valida una lista de idiomas que no lo incluye. Se construye un prompt explícito con
-    los tokens de Gemma 3, sin fingir que purépecha es otro idioma. El entrenamiento y
-    la inferencia usan exactamente el mismo constructor de prompts.
+    Se descarga la plantilla del repositorio original de Google en la revisión fijada y
+    se añade únicamente una entrada a su diccionario de idiomas: `pu` → `Purépecha`.
+    Antes se comprueba que `pu` no esté ocupado; si lo está, se usa `x-purepecha`.
+    Si ambos están ocupados, se detiene sin sobrescribir ningún idioma existente.
+    Las instrucciones, delimitadores y estructura originales se conservan. Entrenamiento
+    e inferencia usan `apply_chat_template` con la misma plantilla, guardada con el adaptador.
+    El nuevo identificador es del proyecto; la capacidad de traducir se aprende del dataset.
     """)
     add("code", """
     from huggingface_hub import HfApi, hf_hub_download
@@ -220,11 +222,15 @@ def build():
     model_revision = previous['model_revision'] if previous else HfApi().model_info(MODEL_ID).sha
     # Comprueba acceso a un archivo gated antes de iniciar una carga pesada.
     hf_hub_download(MODEL_ID, 'config.json', revision=model_revision)
+    import cv_template
+    importlib.reload(cv_template)
+    template_metadata = cv_template.prepare_template(MODEL_ID, model_revision, EXPERIMENT_DIR / 'template')
     config = dict(
         model_id=MODEL_ID, model_revision=model_revision,
         data_manifest_sha256=cv_data.digest(manifest), prompt_version=cv_data.PROMPT_VERSION,
+        template=template_metadata,
         code_sha256={name: cv_data.digest((WORK / name).read_text(encoding='utf-8'))
-                     for name in ('cv_data.py', 'train_fold.py', 'translate.py')},
+                     for name in ('cv_data.py', 'cv_template.py', 'train_fold.py', 'translate.py')},
         seed=SEED, smoke_test=SMOKE_TEST, epochs=EPOCHS, learning_rate=LEARNING_RATE,
         lora_r=LORA_R, lora_alpha=LORA_ALPHA,
         gradient_accumulation_steps=GRADIENT_ACCUMULATION_STEPS,
@@ -235,6 +241,7 @@ def build():
     cv_data.write_json(config_path, config)
     print('Modelo:', MODEL_ID, '| revisión:', model_revision)
     print('Configuración guardada sin credenciales.')
+    print('Código de purépecha:', template_metadata['language_code'], '| pu ya usado por:', template_metadata['pu_already_used_by'])
     """)
     add("markdown", """
     ## 8. Entrenar y evaluar

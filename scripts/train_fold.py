@@ -13,6 +13,7 @@ import time
 
 from cv_data import (DIRECTIONS, PROMPT_VERSION, digest, examples, read_jsonl, read_progress,
                      split_fold, tokenize_example, validate_predictions, write_json, write_jsonl)
+from cv_template import install_template, load_template
 
 
 def run(config_path, fold):
@@ -81,7 +82,11 @@ def run(config_path, fold):
     tokenizer.padding_side = "right"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
-    # Do not replace or call the official template: it validates supported language codes.
+    template, template_metadata = load_template(root / "template")
+    if template_metadata != cfg["template"]:
+        raise ValueError("La plantilla no coincide con la configuración del experimento.")
+    tokenizer = install_template(processor, template)
+    language_code = template_metadata["language_code"]
     for token in ("<bos>", "<start_of_turn>", "<end_of_turn>"):
         token_ids = tokenizer.encode(token, add_special_tokens=False)
         if len(token_ids) != 1 or token_ids[0] == tokenizer.unk_token_id:
@@ -103,7 +108,8 @@ def run(config_path, fold):
         peft_config.revision = cfg["model_revision"]
     model.config.use_cache = False
     model.print_trainable_parameters()
-    train_examples, val_examples = list(examples(train_rows)), list(examples(val_rows))
+    train_examples = list(examples(train_rows, tokenizer, language_code))
+    val_examples = list(examples(val_rows, tokenizer, language_code))
     train_tokens = [tokenize_example(e, tokenizer, cfg["max_seq_length"]) for e in train_examples]
     val_tokens = [tokenize_example(e, tokenizer, cfg["max_seq_length"]) for e in val_examples]
     for example in val_examples:
@@ -182,14 +188,18 @@ def run(config_path, fold):
     adapter_dir = fold_dir / "adapter"
     model.save_pretrained(str(adapter_dir))
     processor.save_pretrained(str(adapter_dir))
-    # Required for inference: the saved official template still excludes Purepecha.
+    # Save the same extended template for AutoTokenizer / AutoProcessor and our inference CLI.
+    tokenizer.save_pretrained(str(adapter_dir))
+    (adapter_dir / "chat_template.jinja").write_text(template, encoding="utf-8")
+    write_json(adapter_dir / "template_metadata.json", template_metadata)
     write_json(adapter_dir / "translation_prompt.json", {
         "version": PROMPT_VERSION, "example_es_pu": train_examples[0]["prompt"],
-        "usage": "Use prompt_for(text, direction) from cv_data.py; add_special_tokens=False.",
+        "usage": "Use the saved chat_template.jinja with structured translation messages and apply_chat_template.",
+        "template": template_metadata,
         "base_model": cfg["model_id"], "revision": cfg["model_revision"],
         "max_seq_length": cfg["max_seq_length"], "max_new_tokens": cfg["max_new_tokens"],
     })
-    for filename in ("cv_data.py", "translate.py"):
+    for filename in ("cv_data.py", "cv_template.py", "translate.py"):
         (adapter_dir / filename).write_text(Path(__file__).with_name(filename).read_text(encoding="utf-8"),
                                            encoding="utf-8")
     # Save terminal training state so an interruption during generation need not retrain an epoch.

@@ -1,9 +1,10 @@
-"""Inference using the same manual prompt used for the CV adapters."""
+"""Inference using the saved extended official TranslateGemma template."""
 import argparse
 import json
 from pathlib import Path
 
 from cv_data import prompt_for
+from cv_template import install_template, sha256
 
 
 def main():
@@ -26,8 +27,13 @@ def main():
     )
     model = PeftModel.from_pretrained(model, str(adapter_path), is_trainable=False)
     tokenizer = getattr(processor, "tokenizer", processor)
+    template = (adapter_path / "chat_template.jinja").read_text(encoding="utf-8")
+    if sha256(template) != specification["template"]["extended_sha256"]:
+        raise ValueError("La plantilla del adaptador cambió.")
+    tokenizer = install_template(processor, template)
     FastModel.for_inference(model)
-    inputs = tokenizer(prompt_for(args.text, args.direction), add_special_tokens=False,
+    inputs = tokenizer(prompt_for(args.text, args.direction, tokenizer,
+                                   specification["template"]["language_code"]), add_special_tokens=False,
                        return_tensors="pt").to("cuda")
     if inputs["input_ids"].shape[1] + max_new_tokens > context:
         raise ValueError("El prompt más la generación supera el contexto del entrenamiento.")

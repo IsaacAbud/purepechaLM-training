@@ -9,7 +9,7 @@ from pathlib import Path
 import unicodedata
 
 DIRECTIONS = ("es-pu", "pu-es")
-PROMPT_VERSION = "purepecha-translation-v1"
+PROMPT_VERSION = "translategemma-official-purepecha-v3"
 CONTROL_TOKENS = ("<bos>", "<eos>", "<start_of_turn>", "<end_of_turn>")
 
 
@@ -147,46 +147,54 @@ def split_fold(rows, fold):
     return train, validation
 
 
-def prompt_for(text, direction):
-    """Manual Gemma 3 control tokens: official TranslateGemma excludes Purepecha.
-
-    Reuse this exact function at inference; do not call the official language validator.
-    """
+def translation_messages(text, direction, language_code="pu", answer=None):
     if direction not in DIRECTIONS:
         raise ValueError(direction)
-    source, target = (("Spanish", "Purepecha (P'urhepecha)") if direction == "es-pu"
-                      else ("Purepecha (P'urhepecha)", "Spanish"))
-    instruction = (
-        f"You are a professional {source} to {target} translator. "
-        f"Your goal is to accurately convey the meaning and nuances of the original {source} "
-        f"text while adhering to {target} grammar, vocabulary, and cultural sensitivities.\n\n"
-        f"Produce only the {target} translation, without any additional explanations or commentary. "
-        f"Please translate the following {source} text into {target}:\n\n\n{text}"
-    )
-    return f"<bos><start_of_turn>user\n{instruction}<end_of_turn>\n<start_of_turn>model\n"
+    source, target = ("es", language_code) if direction == "es-pu" else (language_code, "es")
+    messages = [{"role": "user", "content": [{"type": "text", "source_lang_code": source,
+                                             "target_lang_code": target, "text": text}]}]
+    if answer is not None:
+        messages.append({"role": "assistant", "content": answer})
+    return messages
 
 
-def examples(rows):
+def prompt_for(text, direction, tokenizer, language_code="pu"):
+    return tokenizer.apply_chat_template(translation_messages(text, direction, language_code),
+                                         tokenize=False, add_generation_prompt=True)
+
+
+def examples(rows, tokenizer=None, language_code="pu"):
     for row in rows:
         for direction in DIRECTIONS:
             source, target = (row["es"], row["pu"]) if direction == "es-pu" else (row["pu"], row["es"])
-            yield {"row_index": row["row_index"], "pair_id": row["pair_id"],
-                   "direction": direction, "source": source, "reference": target,
-                   "prompt": prompt_for(source, direction), "completion": target + "<end_of_turn>\n"}
+            example = {"row_index": row["row_index"], "pair_id": row["pair_id"],
+                       "direction": direction, "source": source, "reference": target}
+            if tokenizer is not None:
+                prompt = prompt_for(source, direction, tokenizer, language_code)
+                full = tokenizer.apply_chat_template(translation_messages(source, direction, language_code, target),
+                                                      tokenize=False, add_generation_prompt=False)
+                if not full.startswith(prompt):
+                    raise ValueError("La conversación completa no conserva el prefijo de inferencia.")
+                example.update(prompt=prompt, completion=full[len(prompt):])
+            yield example
 
 
 def tokenize_example(example, tokenizer, max_length):
-    # Separate encoding guarantees a precisely known boundary for masked labels.
-    prompt_ids = tokenizer.encode(example["prompt"], add_special_tokens=False)
-    answer_ids = tokenizer.encode(example["completion"], add_special_tokens=False)
-    ids = prompt_ids + answer_ids
+    # Tokenize the exact full rendering once. A token may join the header's newline
+    # to the first answer character, so lengths of separately encoded strings are unsafe.
+    encoded = tokenizer(example["prompt"] + example["completion"], add_special_tokens=False,
+                        return_offsets_mapping=True)
+    ids = encoded["input_ids"]
+    boundary = len(example["prompt"])
+    labels = [token if end > boundary else -100
+              for token, (_, end) in zip(ids, encoded["offset_mapping"])]
     if len(ids) > max_length:
         raise ValueError(f"Fila {example['row_index']}, {example['direction']}: "
                          f"{len(ids)} tokens > {max_length}. No se trunca ni elimina el par.")
-    if not answer_ids:
+    if not any(label != -100 for label in labels):
         raise ValueError("Respuesta sin tokens.")
     return {"input_ids": ids, "attention_mask": [1] * len(ids),
-            "labels": [-100] * len(prompt_ids) + answer_ids}
+            "labels": labels}
 
 
 def validate_predictions(rows, predictions):
