@@ -126,6 +126,7 @@ MyDrive/purepechaLM-training/<experimento>/
   fold_0/ … fold_4/
     split.json                    # Índices exactos de train y validación
     identity.json                 # Hash de configuración y código
+    process.log                   # stdout/stderr de cada intento, incluidos fallos tempranos
     environment.json              # Versiones, GPU y cuantización
     requirements-freeze.txt
     checkpoints/                  # Adaptador, optimizador, scheduler y RNG
@@ -146,6 +147,13 @@ un fold incompleto se rechazan: restaura el entorno o utiliza otro experimento.
 No se garantiza terminar cinco corridas en una sesión gratuita; mide duración y VRAM
 con la prueba corta. La generación de traducciones puede consumir bastante tiempo.
 Los checkpoints se escriben directamente en Drive para sobrevivir a un reinicio.
+
+Si la sección 8 falla, comparte el error interno que aparece en sus últimas líneas.
+La celda muestra stdout y stderr del proceso y los añade a `fold_N/process.log` en Drive.
+Un `CalledProcessError` con código 1 por sí solo no permite identificar la causa.
+Para diagnosticar una ejecución del notebook anterior, puedes sustituir solo la celda
+de ejecución de la sección 8 por la actual: no cambia el código ni la configuración
+del entrenamiento y conserva el experimento existente.
 
 ## Desarrollo local
 

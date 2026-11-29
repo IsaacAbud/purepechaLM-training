@@ -113,7 +113,7 @@ def build():
     No se fuerza BF16 en T4; Unsloth gestiona la precisión especial de Gemma 3.
     """)
     add("code", """
-    DATASET_PATH = Path('/content/drive/MyDrive/master.jsonl')
+    DATASET_PATH = Path('/content/drive/MyDrive/Purepecha-LM/master.jsonl')
     OUTPUT_BASE = Path('/content/drive/MyDrive/purepechaLM-training')
     EXPERIMENT_NAME = 'translategemma4b_qlora_cv5_template_v3'
     SMOKE_TEST = True
@@ -260,8 +260,15 @@ def build():
     fold. Al reconectar, ejecuta el notebook con el mismo nombre: los folds completos
     se omiten y los incompletos reanudan el último checkpoint. Se puede perder el trabajo
     posterior al último checkpoint si Colab interrumpe. No hay publicación automática.
+
+    La salida de cada proceso se muestra en esta celda y se conserva en
+    `fold_N/process.log` (incluidos errores de importación). Si falla, el mensaje incluye
+    las últimas 40 líneas y la ruta del registro completo. Comparte ese error interno
+    para diagnosticar la causa; el código de salida por sí solo no la identifica.
     """)
     add("code", """
+    from collections import deque
+    from datetime import datetime, timezone
     import subprocess
     import sys
     selected_folds = [0] if SMOKE_TEST else RUN_FOLDS
@@ -269,8 +276,36 @@ def build():
         raise ValueError('RUN_FOLDS debe contener índices entre 0 y 4.')
     for fold in dict.fromkeys(selected_folds):
         print(f'Iniciando fold {fold} en proceso nuevo…', flush=True)
-        subprocess.run([sys.executable, '-u', str(WORK / 'train_fold.py'),
-                        '--config', str(config_path), '--fold', str(fold)], check=True, cwd=str(WORK))
+        log_path = config_path.parent / f'fold_{fold}' / 'process.log'
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        tail = deque(maxlen=40)
+        command = [sys.executable, '-u', str(WORK / 'train_fold.py'),
+                   '--config', str(config_path), '--fold', str(fold)]
+        with log_path.open('a', encoding='utf-8') as log:
+            log.write(f'\\n=== {datetime.now(timezone.utc).isoformat()} | fold {fold} ===\\n')
+            log.flush()
+            with subprocess.Popen(command, cwd=str(WORK), stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, encoding='utf-8',
+                                  errors='replace', bufsize=1) as process:
+                try:
+                    for line in process.stdout:
+                        print(line, end='', flush=True)
+                        log.write(line)
+                        log.flush()
+                        tail.append(line)
+                    returncode = process.wait()
+                except BaseException:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                    raise
+        if returncode:
+            raise RuntimeError(
+                f'Fold {fold} terminó con código {returncode}. Registro: {log_path}\\n'
+                + 'Últimas líneas del proceso:\\n' + ''.join(tail))
     print('Prueba corta terminada. Para CV completa: SMOKE_TEST=False y vuelve a ejecutar desde sección 3.'
           if SMOKE_TEST else 'Folds seleccionados terminados.')
     """)
