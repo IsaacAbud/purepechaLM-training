@@ -2,7 +2,10 @@
 
 El [notebook](nb/Gemma3_(4B).ipynb) entrena **un adaptador bidireccional español ↔
 purépecha** en Colab T4. Usa los primeros 90% de registros para entrenamiento
-y reserva el último 10% para evaluar traducciones con BLEU y chrF++.
+y evalúa pérdida, BLEU y chrF++ en el último 10% después de cada época.
+Ese conjunto se usa para seguimiento de desarrollo, no como test independiente.
+La configuración anterior y las herramientas de inferencia local están conservadas
+en la rama `codex/baseline-holdout90-10-v1`.
 La versión anterior de cinco folds está conservada en la rama
 [`cross-validation`](https://github.com/IsaacAbud/purepechaLM-training/tree/cross-validation).
 
@@ -28,7 +31,7 @@ en Drive; no publica modelos ni envía datos a servicios de seguimiento.
 {"pair_id":"pair_000001","translation":{"es":"Texto español","pu":"Texto purépecha"},"group_id":"group_10"}
 ```
 
-Se conserva **cada fila, su texto y el orden actual del archivo**, ya barajado previamente.
+Se conserva **cada fila, su texto y el orden actual del archivo**.
 El corte es `9 * N // 10`: train recibe las filas anteriores al corte, y test el resto.
 No hay un nuevo shuffle, estratificación, agrupación por fuente ni deduplicación.
 La semilla `3407` se utiliza solo para entrenar. Ambas direcciones se crean después
@@ -54,16 +57,19 @@ permanece congelada. La pérdida solo supervisa la respuesta.
 
 | Ajuste inicial | Valor |
 |---|---:|
-| Rank / alpha / dropout | 8 / 16 / 0 |
-| Learning rate / épocas | 1e-4 / 3 |
-| Batch por GPU / acumulación | 1 / 16 |
+| Rank / alpha / dropout | 16 / 32 / 0.05 |
+| Learning rate / épocas | 2e-4 / 3 |
+| Batch por GPU / acumulación / efectivo | 1 / 16 / 16 |
 | Contexto / máximo de tokens generados | 2048 / 1024 |
 | Optimizador | AdamW de 8 bits |
 | Checkpoints | Cada 100 pasos; últimos 2 |
+| Evaluación | Pérdida + traducción completa al final de cada época |
 
 Son parámetros iniciales ajustables. Unsloth gestiona la precisión de Gemma 3 en T4;
 no se fuerza BF16. Traducciones vacías, tokens de control, secuencias demasiado largas
 y métricas no finitas detienen la ejecución; no se truncan ejemplos silenciosamente.
+Se mantiene el batch efectivo de 16 para conservar margen de VRAM y una comparación
+clara con v1. El rank mayor y dropout pueden aumentar el coste de entrenamiento.
 
 Se conserva la plantilla original de Google en la revisión fijada y solo se añade
 `pu` → `Purépecha` a su diccionario de idiomas. Si `pu` ya está ocupado, se usa
@@ -72,14 +78,15 @@ Se conserva la plantilla original de Google en la revisión fijada y solo se añ
 sus metadatos y hashes. No se añaden tokens al vocabulario. El identificador es del
 proyecto y no implica soporte previo del modelo para purépecha.
 
-**No se usa el test para validación por época, early stopping ni selección de checkpoints.**
-Tras las tres épocas prefijadas se guardan el adaptador final y sus traducciones del
-test con greedy decoding. Se calculan **BLEU y chrF++ de corpus por separado para
-es→pu y pu→es**, con firmas SacreBLEU y conteo de traducciones que alcanzan el límite
-de tokens. `summary.json` verifica la cobertura completa del test y publica los resultados.
-El adaptador final puede usarse directamente.
+**Se evalúa el 10% reservado después de cada época**, con pérdida de respuesta y
+**BLEU/chrF++ de corpus por separado para es→pu y pu→es**, greedy decoding y el
+mismo límite de 1024 tokens que v1. La pérdida usa batch de evaluación 1 y no retiene
+logits. Se conserva el adaptador de cada época, sus predicciones, firmas SacreBLEU y
+conteo de traducciones que alcanzan el límite. `run/epoch_metrics.json` y `summary.json`
+incluyen el historial. No hay early stopping ni selección automática: `run/adapter`
+contiene la última época, y las anteriores quedan en `run/epochs/`.
 
-Cambiar hiperparámetros a partir de esas métricas convierte el test en datos de desarrollo.
+El mismo conjunto se consulta durante desarrollo y deja de ser un test independiente.
 La revisión de traducciones por hablantes sigue siendo necesaria para valorar calidad.
 
 ## Progreso, resultados y reanudación
@@ -94,7 +101,7 @@ Puedes cambiar el intervalo al reanudar sin alterar la identidad del experimento
 Esto reduce la salida; no garantiza que Colab no se desconecte.
 
 ```text
-MyDrive/purepechaLM-training/translategemma4b_qlora_holdout90_10_v1/
+MyDrive/purepechaLM-training/translategemma4b_qlora_holdout90_10_v2_epoch_eval/
   config.json                     # Configuración y revisión del modelo, sin secretos
   data/manifest.json              # Hash, corte 90/10, tamaños y auditoría
   data/pairs.jsonl                # Todas las filas con índice y conjunto
@@ -108,6 +115,13 @@ MyDrive/purepechaLM-training/translategemma4b_qlora_holdout90_10_v1/
     environment.json              # Paquetes, GPU y cuantización
     requirements-freeze.txt
     checkpoints/                  # Adaptador, optimizador, scheduler y RNG
+    epochs/epoch-001-step-000810/  # Ejemplo de primera época con 7193 pares
+      adapter/                    # Adaptador completo para inferencia de esta época
+      identity.json
+      predictions.partial.jsonl   # Recuperación de evaluación interrumpida
+      predictions.jsonl
+      metrics.json                # Pérdida y métricas; marcador de época completa
+    epoch_metrics.json            # Historial de épocas terminadas
     adapter/                      # Adaptador final, tokenizer/processor y plantilla
     predictions.partial.jsonl     # Traducciones recuperables tras una interrupción
     predictions.jsonl             # Test completo en ambas direcciones
@@ -117,9 +131,12 @@ MyDrive/purepechaLM-training/translategemma4b_qlora_holdout90_10_v1/
 
 Tras una desconexión, ejecuta las celdas con el mismo archivo, configuración y nombre
 de experimento. Se reanuda el último checkpoint y se reutilizan las predicciones ya
-guardadas; puede perderse el trabajo posterior al checkpoint. Un experimento completo
+guardadas; puede perderse el trabajo posterior al checkpoint. Antes de evaluar una época
+se guarda un checkpoint con optimizador y RNG. Si se interrumpe la evaluación, se
+recupera con esos mismos pesos antes de continuar el entrenamiento. Se restauran los
+estados aleatorios y el modo de entrenamiento después de evaluar. Un experimento completo
 se omite. Los cambios de datos, código, configuración o versiones se rechazan para
-evitar mezclar resultados. La carpeta nueva mantiene separados los antiguos folds.
+evitar mezclar resultados. La carpeta v2 mantiene separado el entrenamiento v1 y los antiguos folds.
 
 Si falla la sección 8, su error incluye las últimas líneas y la ruta de `run/process.log`.
 El código de salida por sí solo no permite diagnosticar la causa.

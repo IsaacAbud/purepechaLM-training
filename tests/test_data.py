@@ -198,5 +198,5 @@ def test_notebook_embeds_exact_scripts_and_has_no_execution_outputs():
             compile(body, first, "exec")
         else:
             compile(source, "notebook-cell", "exec")
-    for name in ("data.py", "translation_template.py", "progress.py", "train.py", "translate.py"):
+    for name in ("data.py", "translation_template.py", "progress.py", "evaluation.py", "train.py", "translate.py"):
         assert embedded[name] == (root / "scripts" / name).read_text(encoding="utf-8")

@@ -1,4 +1,4 @@
-"""Train one bidirectional QLoRA adapter and evaluate the held-out final 10%."""
+"""Train a bidirectional QLoRA adapter; monitor the final 10% after every epoch."""
 from __future__ import annotations
 
 import argparse
@@ -9,11 +9,13 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import shutil
 
-from data import (PROMPT_VERSION, digest, examples, read_jsonl, read_progress,
+from data import (PROMPT_VERSION, digest, examples, read_jsonl,
                   split_train_test, tokenize_example, score_predictions, write_json, write_jsonl)
 from translation_template import install_template, load_template
 from progress import PeriodicProgress, trainer_progress_callback
+from evaluation import epoch_trainer_class, recovery_callback
 
 
 def quantization_metadata(config):
@@ -113,7 +115,7 @@ def run(config_path):
     model = FastModel.get_peft_model(
         model, finetune_vision_layers=False, finetune_language_layers=True,
         finetune_attention_modules=True, finetune_mlp_modules=True,
-        r=cfg["lora_r"], lora_alpha=cfg["lora_alpha"], lora_dropout=0,
+        r=cfg["lora_r"], lora_alpha=cfg["lora_alpha"], lora_dropout=cfg["lora_dropout"],
         bias="none", random_state=cfg["seed"],
         use_gradient_checkpointing="unsloth",
     )
@@ -125,6 +127,8 @@ def run(config_path):
     test_examples = list(examples(test_rows, tokenizer, language_code))
     train_tokens = [tokenize_example(e, tokenizer, cfg["max_seq_length"])
                     for e in progress.track(train_examples, "Tokenización train")]
+    eval_tokens = [tokenize_example(e, tokenizer, cfg["max_seq_length"])
+                   for e in progress.track(test_examples, "Tokenización evaluación")]
     for example in progress.track(test_examples, "Comprobación de contexto test"):
         prompt_len = len(tokenizer.encode(example["prompt"], add_special_tokens=False))
         if prompt_len + cfg["max_new_tokens"] > cfg["max_seq_length"]:
@@ -154,6 +158,21 @@ def run(config_path):
     # Unsloth handles Gemma 3's special T4 precision path. Do not force BF16 on a T4.
     native_bf16 = torch.cuda.is_bf16_supported()
     force_float32 = os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "1"
+    def save_adapter(directory):
+        model.save_pretrained(str(directory))
+        processor.save_pretrained(str(directory))
+        tokenizer.save_pretrained(str(directory))
+        (directory / "chat_template.jinja").write_text(template, encoding="utf-8")
+        write_json(directory / "template_metadata.json", template_metadata)
+        write_json(directory / "translation_prompt.json", {
+            "version": PROMPT_VERSION, "example_es_pu": train_examples[0]["prompt"],
+            "usage": "Use the saved chat_template.jinja with structured translation messages and apply_chat_template.",
+            "template": template_metadata, "base_model": cfg["model_id"], "revision": cfg["model_revision"],
+            "max_seq_length": cfg["max_seq_length"], "max_new_tokens": cfg["max_new_tokens"],
+        })
+        for filename in ("data.py", "translation_template.py", "translate.py"):
+            (directory / filename).write_text(Path(__file__).with_name(filename).read_text(encoding="utf-8"), encoding="utf-8")
+
     args = SFTConfig(
         output_dir=str(run_dir / "checkpoints"),
         per_device_train_batch_size=1, gradient_accumulation_steps=cfg["gradient_accumulation_steps"],
@@ -165,20 +184,28 @@ def run(config_path):
         bf16=native_bf16 and not force_float32,
         fp16=not native_bf16 and not force_float32,
         logging_steps=1 if cfg["smoke_test"] else 10, logging_nan_inf_filter=False,
-        eval_strategy="no", disable_tqdm=True, save_strategy="steps", save_steps=cfg["save_steps"],
+        eval_strategy=cfg["evaluation_strategy"], per_device_eval_batch_size=1,
+        prediction_loss_only=True, eval_accumulation_steps=1,
+        disable_tqdm=True, save_strategy="steps", save_steps=cfg["save_steps"],
         save_total_limit=2, save_only_model=False, load_best_model_at_end=False,
         max_length=cfg["max_seq_length"], packing=False,
         dataset_kwargs={"skip_prepare_dataset": True},
         remove_unused_columns=False, dataloader_num_workers=0,
         report_to="none", push_to_hub=False,
     )
-    trainer = SFTTrainer(
+    EpochTrainer = epoch_trainer_class(SFTTrainer, FastModel)
+    trainer = EpochTrainer(
         model=model, processing_class=tokenizer, args=args,
         train_dataset=Dataset.from_list(train_tokens),
+        eval_dataset=Dataset.from_list(eval_tokens),
+        epoch_rows=test_rows, epoch_examples=test_examples, epoch_root=run_dir / "epochs",
+        epoch_progress=progress, experiment_identity=run_identity,
+        generation_limit=cfg["max_new_tokens"], save_adapter=save_adapter,
         data_collator=DataCollatorForSeq2Seq(tokenizer=tokenizer, padding=True,
                                            label_pad_token_id=-100, pad_to_multiple_of=8),
         callbacks=[trainer_progress_callback(TrainerCallback, progress)],
     )
+    trainer.add_callback(recovery_callback(TrainerCallback, trainer))
     # disable_tqdm selects PrinterCallback in Transformers; remove both output callbacks.
     # The timed callback is the only source of routine Trainer output.
     trainer.remove_callback(PrinterCallback)
@@ -193,71 +220,32 @@ def run(config_path):
     torch.cuda.reset_peak_memory_stats()
     stats = trainer.train(resume_from_checkpoint=checkpoint)
     adapter_dir = run_dir / "adapter"
-    model.save_pretrained(str(adapter_dir))
-    processor.save_pretrained(str(adapter_dir))
-    # Save the same extended template for AutoTokenizer / AutoProcessor and our inference CLI.
-    tokenizer.save_pretrained(str(adapter_dir))
-    (adapter_dir / "chat_template.jinja").write_text(template, encoding="utf-8")
-    write_json(adapter_dir / "template_metadata.json", template_metadata)
-    write_json(adapter_dir / "translation_prompt.json", {
-        "version": PROMPT_VERSION, "example_es_pu": train_examples[0]["prompt"],
-        "usage": "Use the saved chat_template.jinja with structured translation messages and apply_chat_template.",
-        "template": template_metadata,
-        "base_model": cfg["model_id"], "revision": cfg["model_revision"],
-        "max_seq_length": cfg["max_seq_length"], "max_new_tokens": cfg["max_new_tokens"],
-    })
-    for filename in ("data.py", "translation_template.py", "translate.py"):
-        (adapter_dir / filename).write_text(Path(__file__).with_name(filename).read_text(encoding="utf-8"),
-                                           encoding="utf-8")
+    save_adapter(adapter_dir)
     # Save terminal training state so an interruption during generation need not retrain an epoch.
     trainer.save_state()
     terminal_checkpoint = checkpoint_dir / f"checkpoint-{trainer.state.global_step}"
     if not terminal_checkpoint.exists():
         trainer._save_checkpoint(trainer.model, trial=None)
 
-    FastModel.for_inference(model)
-    model.config.use_cache = True
-    model.eval()
-    eos_ids = list({tokenizer.convert_tokens_to_ids("<end_of_turn>"), tokenizer.eos_token_id} - {None})
-    partial_path = run_dir / "predictions.partial.jsonl"
-    predictions = read_progress(partial_path)
-    expected = {(e["row_index"], e["direction"]): e for e in test_examples}
-    completed = set()
-    for prediction in predictions:
-        key = (prediction["row_index"], prediction["direction"])
-        if key not in expected or key in completed or prediction["reference"] != expected[key]["reference"]:
-            raise ValueError("Predicciones parciales incompatibles o duplicadas.")
-        completed.add(key)
-    progress.update("Traducción test", len(completed), len(test_examples), force=True)
-    with partial_path.open("a", encoding="utf-8") as stream:
-        for example in test_examples:
-            key = (example["row_index"], example["direction"])
-            if key in completed:
-                continue
-            inputs = tokenizer(example["prompt"], add_special_tokens=False,
-                               return_tensors="pt").to("cuda")
-            with torch.inference_mode():
-                generated = model.generate(**inputs, max_new_tokens=cfg["max_new_tokens"],
-                                           do_sample=False, use_cache=True,
-                                           eos_token_id=eos_ids, pad_token_id=tokenizer.pad_token_id)
-            tokens = generated[0, inputs["input_ids"].shape[1]:]
-            prediction = {k: example[k] for k in ("row_index", "pair_id", "direction", "source", "reference")}
-            prediction.update(split="test", prediction=tokenizer.decode(tokens, skip_special_tokens=True).strip(),
-                              generated_tokens=len(tokens),
-                              hit_token_limit=len(tokens) == cfg["max_new_tokens"] and int(tokens[-1]) not in eos_ids)
-            predictions.append(prediction)
-            stream.write(json.dumps(prediction, ensure_ascii=False) + "\n")
-            stream.flush()
-            progress.update("Traducción test", len(predictions), len(test_examples))
-    progress.update("Traducción test", len(predictions), len(test_examples), force=True)
+    # Reuse the final epoch's full evaluation instead of translating it twice.
+    epoch_paths = sorted((run_dir / "epochs").glob("epoch-*/metrics.json"))
+    epoch_metrics = [json.loads(path.read_text(encoding="utf-8")) for path in epoch_paths]
+    expected_epochs = 1 if cfg["smoke_test"] else cfg["epochs"]
+    if len(epoch_metrics) != expected_epochs or epoch_metrics[-1]["identity"]["global_step"] != trainer.state.global_step:
+        raise ValueError("Faltan evaluaciones completas de alguna época.")
+    final_epoch_dir = epoch_paths[-1].parent
+    predictions = read_jsonl(final_epoch_dir / "predictions.jsonl")
     scores = score_predictions(test_rows, predictions)
     write_jsonl(run_dir / "predictions.jsonl", predictions)
+    shutil.copyfile(final_epoch_dir / "predictions.partial.jsonl", run_dir / "predictions.partial.jsonl")
+    write_json(run_dir / "epoch_metrics.json", epoch_metrics)
     # This marker is written last. A failed or interrupted run is never counted as complete.
     metrics = {"strategy": "ordered_90_10_holdout", "smoke_test": cfg["smoke_test"], "directions": scores,
                "train": stats.metrics,
                "elapsed_seconds_this_process": time.monotonic() - started,
                "peak_gpu_gb": torch.cuda.max_memory_reserved() / 1024**3,
-               "identity": run_identity}
+               "identity": run_identity, "evaluation_role": "development",
+               "epochs": epoch_metrics}
     write_json(run_dir / "metrics.json", metrics)
     print(json.dumps(metrics, ensure_ascii=False, indent=2), flush=True)
 

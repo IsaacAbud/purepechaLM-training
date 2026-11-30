@@ -243,6 +243,8 @@ def summarize(experiment_dir):
                "test_pairs": len(test), "split_method": manifest["split_method"],
                "input_sha256": manifest["input_sha256"],
                "duplicates": manifest["duplicates"], "directions": scores}
+    if "epochs" in metrics:
+        summary.update(evaluation_role=metrics["evaluation_role"], epochs=metrics["epochs"])
     write_json(root / "summary.json", summary)
     return summary
 

@@ -32,6 +32,7 @@ def trainer_progress_callback(callback_base, progress):
     class TimedProgress(callback_base):
         def on_train_begin(self, args, state, control, **kwargs):
             self.logs = {}
+            self.eval_phase, self.eval_seen = None, 0
             progress.update("Entrenamiento", state.global_step, state.max_steps, force=True)
 
         def on_log(self, args, state, control, logs=None, **kwargs):
@@ -43,6 +44,19 @@ def trainer_progress_callback(callback_base, progress):
         def on_step_end(self, args, state, control, **kwargs):
             progress.update("Entrenamiento", state.global_step, state.max_steps,
                             detail=f"época={state.epoch}; métricas={self.logs}")
+
+        def on_prediction_step(self, args, state, control, eval_dataloader=None, **kwargs):
+            phase = f"Pérdida evaluación época {state.epoch:g}"
+            if phase != self.eval_phase:
+                self.eval_phase, self.eval_seen = phase, 0
+                progress.update(phase, 0, len(eval_dataloader), force=True)
+            self.eval_seen += 1
+            progress.update(phase, self.eval_seen, len(eval_dataloader))
+
+        def on_evaluate(self, args, state, control, metrics=None, **kwargs):
+            if self.eval_phase:
+                progress.update(self.eval_phase, self.eval_seen, self.eval_seen,
+                                detail=str(metrics), force=True)
 
         def on_train_end(self, args, state, control, **kwargs):
             progress.update("Entrenamiento", state.global_step, state.max_steps,

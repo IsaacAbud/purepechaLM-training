@@ -21,12 +21,13 @@ def build():
 
     **Un solo adaptador bidireccional**. Se entrena con los primeros `floor(0.9 × N)`
     pares y se reserva el resto (último 10%, redondeado hacia arriba) para test.
-    Se conserva el orden de `master.jsonl`, ya barajado previamente. No se vuelve a
+    Se conserva el orden existente de `master.jsonl`. No se vuelve a
     barajar, estratificar ni deduplicar. Ambas direcciones se crean después del corte.
 
-    El test se traduce una sola vez al finalizar las épocas prefijadas, para calcular
-    BLEU y chrF++ por dirección. No se usa para validación por época, early stopping
-    ni selección del mejor checkpoint. El progreso se muestra cada 60 segundos.
+    Al terminar cada época se evalúa la pérdida y se traduce todo el 10% reservado
+    para calcular BLEU y chrF++ por dirección. Ese conjunto se usa para seguimiento
+    de desarrollo, no como test independiente. Se conserva el adaptador de cada época
+    y el final; no hay early stopping ni selección automática. Progreso cada 60 segundos.
 
     Ejecuta las celdas en orden en **Colab → Entorno de ejecución → Cambiar tipo → T4**.
     Primero usa `SMOKE_TEST=True` para comprobar instalación y VRAM. Después cambia a
@@ -106,25 +107,29 @@ def build():
     sus resultados solo comprueban funcionamiento. Usa `SMOKE_TEST=False` para
     la ejecución completa. No se reutilizan los checkpoints de cross-validation.
     `PROGRESS_EVERY_SECONDS` controla la salida de todas las etapas (60 por defecto).
-    Los hiperparámetros son iniciales: rank 8, alpha 16, LR 1e-4, 3 épocas,
-    batch 1 con acumulación de 16 y contexto 2048. Unsloth gestiona la precisión en T4.
+    Configuración v2: rank 16, alpha 32, dropout 0.05, LR 2e-4, 3 épocas,
+    batch 1 con acumulación de 16 (efectivo 16) y contexto 2048.
+    Unsloth gestiona la precisión en T4. El dropout puede reducir la velocidad.
     """)
     add("code", """
     DATASET_PATH = Path('/content/drive/MyDrive/Purepecha-LM/master.jsonl')
     OUTPUT_BASE = Path('/content/drive/MyDrive/purepechaLM-training')
-    EXPERIMENT_NAME = 'translategemma4b_qlora_holdout90_10_v1'
+    EXPERIMENT_NAME = 'translategemma4b_qlora_holdout90_10_v2_epoch_eval'
     SMOKE_TEST = True
     PROGRESS_EVERY_SECONDS = 60
     SEED = 3407  # Solo entrenamiento; la división conserva el orden del archivo.
     MODEL_ID = 'google/translategemma-4b-it'
+    MODEL_REVISION = '10042cb0e6e7fdce748996a71dc3dc432a4e0c89'  # Misma base que v1.
     ES_KEY = 'translation.es'
     PU_KEY = 'translation.pu'
     MAX_SEQ_LENGTH = 2048
     MAX_NEW_TOKENS = 1024
     EPOCHS = 3
-    LEARNING_RATE = 1e-4
-    LORA_R = 8
-    LORA_ALPHA = 16
+    LEARNING_RATE = 2e-4
+    LORA_R = 16
+    LORA_ALPHA = 32
+    LORA_DROPOUT = 0.05
+    EVALUATION_STRATEGY = 'epoch'
     GRADIENT_ACCUMULATION_STEPS = 16
     SAVE_STEPS = 100
 
@@ -160,7 +165,7 @@ def build():
     Estas celdas materializan los scripts en `/content/purepecha_holdout`. Están incluidos
     en el notebook para poder ejecutarlo antes de publicar el repositorio en GitHub.
     """)
-    for name in ("data.py", "translation_template.py", "progress.py", "train.py", "translate.py"):
+    for name in ("data.py", "translation_template.py", "progress.py", "evaluation.py", "train.py", "translate.py"):
         source = (ROOT / "scripts" / name).read_text(encoding="utf-8")
         add("code", "%%writefile /content/purepecha_holdout/" + name + "\n" + source)
     add("markdown", """
@@ -190,8 +195,8 @@ def build():
     add("markdown", """
     ## 7. Fijar el checkpoint base y guardar la configuración
 
-    La primera ejecución resuelve la revisión de Hugging Face a un SHA y la conserva
-    para este entrenamiento y sus reanudaciones. Cambiar datos, prompt, código o hiperparámetros
+    Se fija la misma revisión SHA del modelo base que v1 para comparar configuraciones.
+    Se conserva para este entrenamiento y sus reanudaciones. Cambiar datos, prompt, código o hiperparámetros
     exige un nombre de experimento nuevo. No se escribe el token en la configuración.
 
     Se descarga la plantilla del repositorio original de Google en la revisión fijada y
@@ -203,10 +208,10 @@ def build():
     El nuevo identificador es del proyecto; la capacidad de traducir se aprende del dataset.
     """)
     add("code", """
-    from huggingface_hub import HfApi, hf_hub_download
+    from huggingface_hub import hf_hub_download
     config_path = EXPERIMENT_DIR / 'config.json'
     previous = json.loads(config_path.read_text(encoding='utf-8')) if config_path.exists() else None
-    model_revision = previous['model_revision'] if previous else HfApi().model_info(MODEL_ID).sha
+    model_revision = MODEL_REVISION
     # Comprueba acceso a un archivo gated antes de iniciar una carga pesada.
     hf_hub_download(MODEL_ID, 'config.json', revision=model_revision)
     import translation_template
@@ -217,9 +222,10 @@ def build():
         data_manifest_sha256=data.digest(manifest), prompt_version=data.PROMPT_VERSION,
         template=template_metadata,
         code_sha256={name: data.digest((WORK / name).read_text(encoding='utf-8'))
-                     for name in ('data.py', 'translation_template.py', 'progress.py', 'train.py', 'translate.py')},
+                     for name in ('data.py', 'translation_template.py', 'progress.py', 'evaluation.py', 'train.py', 'translate.py')},
         seed=SEED, smoke_test=SMOKE_TEST, epochs=EPOCHS, learning_rate=LEARNING_RATE,
-        lora_r=LORA_R, lora_alpha=LORA_ALPHA,
+        lora_r=LORA_R, lora_alpha=LORA_ALPHA, lora_dropout=LORA_DROPOUT,
+        evaluation_strategy=EVALUATION_STRATEGY,
         gradient_accumulation_steps=GRADIENT_ACCUMULATION_STEPS,
         max_seq_length=MAX_SEQ_LENGTH, max_new_tokens=MAX_NEW_TOKENS, save_steps=SAVE_STEPS,
     )
@@ -235,14 +241,16 @@ def build():
 
     Se carga la base en NF4 de 4 bits con doble cuantización y se crea un LoRA nuevo.
     La pérdida se calcula solo sobre la traducción de salida. No se truncan frases:
-    si una supera el contexto, se detiene. El test no interviene en las épocas de
-    entrenamiento ni en la elección de checkpoints; se evalúa el adaptador final.
-    Al terminar se traducen todos los pares del test en ambas direcciones con greedy
-    decoding y se calculan BLEU y chrF++ de corpus por dirección.
+    si una supera el contexto, se detiene. Al terminar cada época se evalúa la pérdida
+    con batch 1 y sin acumular logits, y se traducen todos los pares reservados en ambas
+    direcciones con greedy decoding. Se calculan BLEU y chrF++ por dirección.
+    El 10% se usa para seguimiento de desarrollo. No se modifica el dataset ni el corte.
 
-    Checkpoints con optimizador cada 100 pasos en Drive, dos conservados. Al reconectar,
-    ejecuta el notebook con el mismo experimento: se reanuda el último checkpoint y se
-    reutilizan las traducciones ya guardadas. Un experimento completo se omite.
+    Checkpoints con optimizador cada 100 pasos y antes de cada evaluación, dos conservados.
+    Cada época guarda su adaptador y resultados en `run/epochs/`. Al reconectar con el
+    mismo experimento se recupera una evaluación interrumpida desde el checkpoint exacto
+    y sus traducciones parciales antes de continuar. El adaptador final queda en `run/adapter`.
+    La generación final reutiliza los resultados de la última época. Un experimento completo se omite.
 
     Se desactivan las barras por registro en el entrenador y se usa progreso temporizado
     durante tokenización, entrenamiento y traducción. La celda también filtra barras de
@@ -285,7 +293,7 @@ def build():
                         continue
                     progress = progress_pattern.fullmatch(line)
                     if progress:
-                        now = time.monotonic()
+                        now = time.perf_counter()
                         current, total = map(int, progress.groups())
                         if (last_progress_time is not None and current < total
                                 and now - last_progress_time < PROGRESS_EVERY_SECONDS):
@@ -312,14 +320,15 @@ def build():
           if SMOKE_TEST else 'Entrenamiento y test terminados.')
     """)
     add("markdown", """
-    ## 9. Resultados del test reservado
+    ## 9. Resultados por época y del adaptador final
 
     Se comprueba que cada par del test tenga exactamente una predicción por dirección.
     `summary.json` contiene BLEU y chrF++ de corpus con sus firmas SacreBLEU y conteo de
     traducciones que alcanzaron el límite de tokens. No hay promedios entre folds.
-    El adaptador final está listo para inferencia; no hace falta otra corrida.
-    Usar estos resultados para ajustar hiperparámetros convierte el test en datos de
-    desarrollo. La revisión de traducciones por hablantes sigue siendo necesaria.
+    `run/epoch_metrics.json` y `summary.json` incluyen pérdida y métricas por época;
+    las predicciones y adaptadores de cada época están en `run/epochs/`.
+    El adaptador final está listo para inferencia. El conjunto reservado tiene función
+    de desarrollo. La revisión de traducciones por hablantes sigue siendo necesaria.
     """)
     add("code", """
     if SMOKE_TEST:
