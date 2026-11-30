@@ -3,13 +3,13 @@ import argparse
 import json
 from pathlib import Path
 
-from cv_data import prompt_for
-from cv_template import install_template, sha256
+from data import prompt_for
+from translation_template import install_template, sha256
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("adapter", help="Path to a completed fold's adapter directory")
+    parser.add_argument("adapter", help="Path to the completed run's adapter directory")
     parser.add_argument("direction", choices=["es-pu", "pu-es"])
     parser.add_argument("text")
     parser.add_argument("--max-new-tokens", type=int, default=None)

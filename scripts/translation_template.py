@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from cv_data import write_json
+from data import write_json
 
 LANGUAGE_NAME = "Purépecha"
 TEMPLATE_VERSION = "translategemma-official-purepecha-v3"

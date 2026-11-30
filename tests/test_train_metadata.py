@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from cv_data import write_json
-from train_fold import quantization_metadata
+from data import write_json
+from train import quantization_metadata
 
 
 def test_quantization_with_torch_dtypes_can_be_saved_without_mutating_model(tmp_path):

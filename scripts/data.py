@@ -1,8 +1,8 @@
-"""Consecutive, equal-sized pair-level folds preserving the input file order."""
+"""Ordered 90/10 pair-level train/test split; never shuffle or deduplicate."""
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
+from collections import defaultdict
 import hashlib
 import json
 from pathlib import Path
@@ -82,25 +82,22 @@ def audit_duplicates(rows):
         for row in rows:
             groups[key(row)].append(row)
         repeated = [g for g in groups.values() if len(g) > 1]
-        crossed = [g for g in repeated if len({r["fold"] for r in g}) > 1]
+        crossed = [g for g in repeated if len({r["split"] for r in g}) > 1]
         audit[name] = {
             "redundant_rows": sum(len(g) - 1 for g in repeated),
-            "groups_spanning_folds": len(crossed),
-            "rows_in_cross_fold_groups": sum(map(len, crossed)),
+            "groups_spanning_train_test": len(crossed),
+            "rows_in_cross_split_groups": sum(map(len, crossed)),
             "example_row_indices": [[r["row_index"] for r in g] for g in crossed[:10]],
         }
     return audit
 
 
-def prepare(input_path, output_dir, n_folds=5,
-            es_key="translation.es", pu_key="translation.pu"):
-    """Preserve every row in order; consecutive blocks, remainder distributed first."""
-    if n_folds < 2:
-        raise ValueError("Se requieren al menos dos folds.")
+def prepare(input_path, output_dir, es_key="translation.es", pu_key="translation.pu"):
+    """First floor(9*N/10) pairs train; the remaining pairs form the held-out test."""
     input_path, output_dir = Path(input_path), Path(output_dir)
     original = read_jsonl(input_path)
-    if len(original) < n_folds:
-        raise ValueError("Hay menos pares que folds.")
+    if len(original) < 2:
+        raise ValueError("Se requieren al menos dos pares para train/test.")
     rows = []
     for index, record in enumerate(original):
         try:
@@ -113,20 +110,15 @@ def prepare(input_path, output_dir, n_folds=5,
             raise ValueError(f"Fila {index + 1}: contiene tokens de control del modelo.")
         rows.append({"row_index": index, "pair_id": record.get("pair_id", f"row_{index:06d}"),
                      "es": es, "pu": pu})
-    base, remainder = divmod(len(rows), n_folds)
-    start = 0
-    for fold in range(n_folds):
-        end = start + base + (fold < remainder)
-        for index in range(start, end):
-            rows[index]["fold"] = fold
-        start = end
+    boundary = len(rows) * 9 // 10
+    for index, row in enumerate(rows):
+        row["split"] = "train" if index < boundary else "test"
     manifest = {
-        "schema_version": 2, "input_sha256": hashlib.sha256(input_path.read_bytes()).hexdigest(),
-        "n_folds": n_folds, "n_pairs": len(rows),
+        "schema_version": 3, "input_sha256": hashlib.sha256(input_path.read_bytes()).hexdigest(),
+        "n_pairs": len(rows), "train_pairs": boundary, "test_pairs": len(rows) - boundary,
         "es_key": es_key, "pu_key": pu_key,
-        "split_method": "consecutive_equal_size_by_row_no_shuffle_no_stratification_no_deduplication",
+        "split_method": "ordered_first_90_percent_train_last_10_percent_test_no_shuffle_no_stratification_no_deduplication",
         "pairs_sha256": digest(rows),
-        "fold_sizes": [sum(r["fold"] == f for r in rows) for f in range(n_folds)],
         "duplicates": audit_duplicates(rows),
     }
     manifest_path = output_dir / "manifest.json"
@@ -134,17 +126,21 @@ def prepare(input_path, output_dir, n_folds=5,
         if json.loads(manifest_path.read_text(encoding="utf-8")) != manifest:
             raise ValueError("Los datos o la división cambiaron. Usa otro directorio de experimento.")
     write_jsonl(output_dir / "pairs.jsonl", rows)
+    train, test = split_train_test(rows)
+    write_jsonl(output_dir / "train.jsonl", train)
+    write_jsonl(output_dir / "test.jsonl", test)
     write_json(manifest_path, manifest)
     return rows, manifest
 
 
-def split_fold(rows, fold):
-    train = [r for r in rows if r["fold"] != fold]
-    validation = [r for r in rows if r["fold"] == fold]
-    if not train or not validation:
-        raise ValueError(f"Fold {fold}: train o validation vacío.")
-    assert not ({r["row_index"] for r in train} & {r["row_index"] for r in validation})
-    return train, validation
+def split_train_test(rows):
+    train = [r for r in rows if r["split"] == "train"]
+    test = [r for r in rows if r["split"] == "test"]
+    if not train or not test or len(train) + len(test) != len(rows):
+        raise ValueError("División train/test vacía o inválida.")
+    if {r["row_index"] for r in train} & {r["row_index"] for r in test}:
+        raise ValueError("Una fila aparece en train y test.")
+    return train, test
 
 
 def translation_messages(text, direction, language_code="pu", answer=None):
@@ -201,46 +197,53 @@ def validate_predictions(rows, predictions):
     expected = {(r["row_index"], d) for r in rows for d in DIRECTIONS}
     actual = [(p["row_index"], p["direction"]) for p in predictions]
     if len(actual) != len(set(actual)) or set(actual) != expected:
-        raise ValueError("Predicciones duplicadas, faltantes o ajenas al fold.")
+        raise ValueError("Predicciones duplicadas, faltantes o ajenas al test.")
     return True
 
 
-def summarize(experiment_dir):
-    """Only aggregate a full set of out-of-fold translations, never partial runs."""
+def score_predictions(rows, predictions):
+    """Score every held-out pair exactly once in each translation direction."""
     from sacrebleu.metrics import BLEU, CHRF
+    validate_predictions(rows, predictions)
+    expected = {(e["row_index"], e["direction"]): e for e in examples(rows)}
+    for prediction in predictions:
+        example = expected[(prediction["row_index"], prediction["direction"])]
+        if prediction["reference"] != example["reference"]:
+            raise ValueError("La referencia no coincide con el test reservado.")
+    scores = {}
+    for direction in DIRECTIONS:
+        subset = [p for p in predictions if p["direction"] == direction]
+        hypotheses, references = [p["prediction"] for p in subset], [[p["reference"] for p in subset]]
+        chrf, bleu = CHRF(word_order=2), BLEU(tokenize="13a")
+        scores[direction] = {
+            "n": len(subset), "chrf_pp": chrf.corpus_score(hypotheses, references).score,
+            "bleu": bleu.corpus_score(hypotheses, references).score,
+            "chrf_signature": str(chrf.get_signature()), "bleu_signature": str(bleu.get_signature()),
+            "hit_token_limit": sum(p.get("hit_token_limit", False) for p in subset),
+        }
+    return scores
+
+
+def summarize(experiment_dir):
+    """Publish one complete held-out test evaluation; reject smoke/partial runs."""
     root = Path(experiment_dir)
     rows = read_jsonl(root / "data" / "pairs.jsonl")
     manifest = json.loads((root / "data" / "manifest.json").read_text(encoding="utf-8"))
     if digest(rows) != manifest["pairs_sha256"]:
         raise ValueError("Los pares preparados no coinciden con su manifiesto.")
-    fold_metrics, all_predictions = [], []
-    for fold in range(manifest["n_folds"]):
-        fold_dir = root / f"fold_{fold}"
-        metrics = json.loads((fold_dir / "metrics.json").read_text(encoding="utf-8"))
-        if metrics["smoke_test"]:
-            raise ValueError("Una prueba corta no es una evaluación completa.")
-        predictions = read_jsonl(fold_dir / "predictions.jsonl")
-        validate_predictions([r for r in rows if r["fold"] == fold], predictions)
-        fold_metrics.append(metrics)
-        all_predictions.extend(predictions)
-    validate_predictions(rows, all_predictions)
-    import statistics
-    summary = {"n_folds": manifest["n_folds"], "n_pairs": len(rows),
-               "duplicates": manifest["duplicates"], "directions": {}}
-    for direction in DIRECTIONS:
-        subset = [p for p in all_predictions if p["direction"] == direction]
-        hypotheses, references = [p["prediction"] for p in subset], [[p["reference"] for p in subset]]
-        chrf, bleu = CHRF(word_order=2), BLEU(tokenize="13a")
-        result = {"n": len(subset), "oof_chrf_pp": chrf.corpus_score(hypotheses, references).score,
-                  "oof_bleu": bleu.corpus_score(hypotheses, references).score,
-                  "chrf_signature": str(chrf.get_signature()), "bleu_signature": str(bleu.get_signature())}
-        for metric in ("chrf_pp", "bleu"):
-            scores = [m["directions"][direction][metric] for m in fold_metrics]
-            result[metric + "_mean"] = statistics.mean(scores)
-            result[metric + "_std_sample"] = statistics.stdev(scores)
-        summary["directions"][direction] = result
+    metrics = json.loads((root / "run" / "metrics.json").read_text(encoding="utf-8"))
+    if metrics["smoke_test"]:
+        raise ValueError("Una prueba corta no es una evaluación completa.")
+    train, test = split_train_test(rows)
+    predictions = read_jsonl(root / "run" / "predictions.jsonl")
+    scores = score_predictions(test, predictions)
+    if scores != metrics["directions"]:
+        raise ValueError("Las métricas no coinciden con las predicciones del test.")
+    summary = {"n_training_runs": 1, "n_pairs": len(rows), "train_pairs": len(train),
+               "test_pairs": len(test), "split_method": manifest["split_method"],
+               "input_sha256": manifest["input_sha256"],
+               "duplicates": manifest["duplicates"], "directions": scores}
     write_json(root / "summary.json", summary)
-    write_jsonl(root / "oof_predictions.jsonl", all_predictions)
     return summary
 
 

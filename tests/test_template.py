@@ -3,8 +3,8 @@ import json
 import pytest
 
 from conftest import ORIGINAL, TemplateTokenizer
-from cv_data import examples, tokenize_example, translation_messages, write_json
-from cv_template import (LANGUAGES, LANGUAGE_NAME, extend_template, install_template,
+from data import examples, tokenize_example, translation_messages, write_json
+from translation_template import (LANGUAGES, LANGUAGE_NAME, extend_template, install_template,
                          load_template, sha256)
 
 

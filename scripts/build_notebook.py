@@ -17,21 +17,21 @@ def build():
         cells.append(cell)
 
     add("markdown", """
-    # TranslateGemma 4B · español ↔ purépecha · QLoRA · 5 folds
+    # TranslateGemma 4B · español ↔ purépecha · QLoRA · train/test 90/10
 
-    **Cinco adaptadores bidireccionales independientes**, con folds consecutivos de tamaño
-    casi idéntico (diferencia máxima: un par). Se conserva el orden actual de `master.jsonl`,
-    que ya fue barajado previamente. No se vuelve a barajar al dividir los folds.
-    No se estratifica por fuente ni se utiliza `group_id`. Las dos direcciones se crean
-    después de dividir. Cada fold se carga de nuevo desde el mismo checkpoint de Google.
+    **Un solo adaptador bidireccional**. Se entrena con los primeros `floor(0.9 × N)`
+    pares y se reserva el resto (último 10%, redondeado hacia arriba) para test.
+    Se conserva el orden de `master.jsonl`, ya barajado previamente. No se vuelve a
+    barajar, estratificar ni deduplicar. Ambas direcciones se crean después del corte.
+
+    El test se traduce una sola vez al finalizar las épocas prefijadas, para calcular
+    BLEU y chrF++ por dirección. No se usa para validación por época, early stopping
+    ni selección del mejor checkpoint. El progreso se muestra cada 60 segundos.
 
     Ejecuta las celdas en orden en **Colab → Entorno de ejecución → Cambiar tipo → T4**.
-    Primero ejecuta la prueba corta (`SMOKE_TEST=True`). Después cambia a `False` y ejecuta
-    de nuevo desde configuración para entrenar los cinco folds completos.
-
-    Este notebook contiene el código necesario: puedes subirlo directamente a Colab sin
-    publicar cambios en GitHub. Los datos, adaptadores y checkpoints se guardan en tu Drive.
-    El notebook de Unsloth enlazado originalmente abre su repositorio, no esta adaptación.
+    Primero usa `SMOKE_TEST=True` para comprobar instalación y VRAM. Después cambia a
+    `False` y ejecuta desde configuración para el entrenamiento y test completos.
+    Datos, adaptador y checkpoints se guardan en Drive. El notebook es autocontenido.
     """)
     add("markdown", """
     ## 1. Instalación
@@ -48,7 +48,7 @@ def build():
     import subprocess
     import sys
 
-    WORK = Path('/content/purepecha_cv')
+    WORK = Path('/content/purepecha_holdout')
     WORK.mkdir(parents=True, exist_ok=True)
     (WORK / 'requirements-colab.txt').write_text({requirements!r}, encoding='utf-8')
     constraints = []
@@ -69,10 +69,10 @@ def build():
     [google/translategemma-4b-it](https://huggingface.co/google/translategemma-4b-it).
     Crea un token nuevo con acceso de lectura a este modelo. En el icono de llave 🔑 de
     Colab crea el secreto **HF_TOKEN** y activa el acceso para este notebook.
-    No pegues el token en las celdas. Revoca el token que compartiste en el chat.
+    No pegues el token en las celdas.
 
     Drive pedirá autorización para montarse. El acceso a la GPU se comprueba sin cargar
-    bibliotecas de entrenamiento en el proceso principal: cada fold tendrá su proceso.
+    bibliotecas de entrenamiento en el proceso principal: el entrenamiento tendrá su proceso.
     """)
     add("code", """
     import os
@@ -81,7 +81,7 @@ def build():
     from pathlib import Path
     from google.colab import drive, userdata
 
-    WORK = Path('/content/purepecha_cv')
+    WORK = Path('/content/purepecha_holdout')
     WORK.mkdir(parents=True, exist_ok=True)
     drive.mount('/content/drive')
     try:
@@ -98,27 +98,24 @@ def build():
     add("markdown", """
     ## 3. Configuración
 
-    `DATASET_PATH` debe apuntar a tu archivo actual. Si está en otra carpeta, cambia solo
-    esa ruta. No se usa automáticamente otra copia ni se sustituye el archivo.
-    Con 7,193 pares los folds tendrán 1,439 / 1,439 / 1,439 / 1,438 / 1,438 pares.
-    Se admiten los campos `translation.es` y `translation.pu`.
+    Ajusta `DATASET_PATH` a tu archivo actual, con campos `translation.es` y
+    `translation.pu`. Para 7,193 pares: train = 6,473 (filas 1–6,473), test = 720
+    (filas 6,474–7,193). Se generan 12,946 ejemplos de train y 1,440 de test.
 
-    La prueba corta usa 16 pares de entrenamiento, 4 de validación y 2 pasos en fold 0.
-    Sus archivos se guardan en otra carpeta y **no cuentan como validación cruzada**.
-    Al pasar a `SMOKE_TEST=False`, `RUN_FOLDS=[0,1,2,3,4]` ejecuta el experimento completo.
-    También puedes seleccionar un fold por sesión, conservando el mismo `EXPERIMENT_NAME`.
-
-    Los hiperparámetros son un punto de partida, no una búsqueda optimizada: rank 8,
-    alpha 16, LR 1e-4, 3 épocas, batch 1 con acumulación de 16 y contexto 2048.
-    No se fuerza BF16 en T4; Unsloth gestiona la precisión especial de Gemma 3.
+    La prueba corta usa 16 pares de train, 4 de test y 2 pasos en otra carpeta;
+    sus resultados solo comprueban funcionamiento. Usa `SMOKE_TEST=False` para
+    la ejecución completa. No se reutilizan los checkpoints de cross-validation.
+    `PROGRESS_EVERY_SECONDS` controla la salida de todas las etapas (60 por defecto).
+    Los hiperparámetros son iniciales: rank 8, alpha 16, LR 1e-4, 3 épocas,
+    batch 1 con acumulación de 16 y contexto 2048. Unsloth gestiona la precisión en T4.
     """)
     add("code", """
     DATASET_PATH = Path('/content/drive/MyDrive/Purepecha-LM/master.jsonl')
     OUTPUT_BASE = Path('/content/drive/MyDrive/purepechaLM-training')
-    EXPERIMENT_NAME = 'translategemma4b_qlora_cv5_template_v4'
+    EXPERIMENT_NAME = 'translategemma4b_qlora_holdout90_10_v1'
     SMOKE_TEST = True
-    RUN_FOLDS = [0, 1, 2, 3, 4]
-    SEED = 3407  # Solo entrenamiento; no se usa para dividir los folds.
+    PROGRESS_EVERY_SECONDS = 60
+    SEED = 3407  # Solo entrenamiento; la división conserva el orden del archivo.
     MODEL_ID = 'google/translategemma-4b-it'
     ES_KEY = 'translation.es'
     PU_KEY = 'translation.pu'
@@ -133,7 +130,7 @@ def build():
 
     EXPERIMENT_DIR = OUTPUT_BASE / (EXPERIMENT_NAME + ('_smoke' if SMOKE_TEST else ''))
     EXPERIMENT_DIR.mkdir(parents=True, exist_ok=True)
-    print('Modo:', 'PRUEBA CORTA' if SMOKE_TEST else 'CROSS VALIDATION COMPLETA')
+    print('Modo:', 'PRUEBA CORTA' if SMOKE_TEST else 'ENTRENAMIENTO ÚNICO + TEST 90/10')
     print('Resultados:', EXPERIMENT_DIR)
     """)
     add("markdown", """
@@ -160,51 +157,41 @@ def build():
     add("markdown", """
     ## 5. Código del experimento
 
-    Estas celdas materializan los scripts en `/content/purepecha_cv`. Están incluidos
+    Estas celdas materializan los scripts en `/content/purepecha_holdout`. Están incluidos
     en el notebook para poder ejecutarlo antes de publicar el repositorio en GitHub.
     """)
-    for name in ("cv_data.py", "cv_template.py", "train_fold.py", "translate.py"):
+    for name in ("data.py", "translation_template.py", "progress.py", "train.py", "translate.py"):
         source = (ROOT / "scripts" / name).read_text(encoding="utf-8")
-        add("code", "%%writefile /content/purepecha_cv/" + name + "\n" + source)
+        add("code", "%%writefile /content/purepecha_holdout/" + name + "\n" + source)
     add("markdown", """
-    ## 6. Preparar y comprobar los cinco folds
+    ## 6. Preparar y comprobar train/test 90/10
 
-    Se toman bloques consecutivos en el orden actual del archivo, sin volver a barajarlo.
-    Para 7,193 pares, las posiciones (desde 1) son: 1–1,439; 1,440–2,878;
-    2,879–4,317; 4,318–5,755; 5,756–7,193.
-    Se conservan texto y filas: no hay deduplicación ni estratificación. `row_index` es
-    la identidad de cada fila; ambas direcciones se mantienen en su fold.
-
-    El reporte de duplicados usa NFC, espacios y minúsculas **solo para auditar**.
-    Puede haber textos o pares repetidos entre folds al conservar el archivo original;
-    en ese caso las métricas no miden exclusivamente traducciones no vistas.
+    Se conservan todas las filas y su texto, sin barajar ni deduplicar. Ambas direcciones
+    de una fila pertenecen siempre al mismo conjunto. `row_index` es su posición desde 0.
+    Se guardan `data/train.jsonl`, `data/test.jsonl` y un manifiesto con hash del archivo.
+    La normalización se usa solo para auditar repeticiones. Duplicados entre train y test
+    pueden dar métricas optimistas; el reporte los muestra sin alterar el corte solicitado.
     """)
     add("code", """
     import importlib
     import json
     import sys
     sys.path.insert(0, str(WORK))
-    import cv_data
-    importlib.reload(cv_data)
+    import data
+    importlib.reload(data)
 
-    rows, manifest = cv_data.prepare(DATASET_PATH, EXPERIMENT_DIR / 'data',
-                                     n_folds=5, es_key=ES_KEY, pu_key=PU_KEY)
+    rows, manifest = data.prepare(DATASET_PATH, EXPERIMENT_DIR / 'data', es_key=ES_KEY, pu_key=PU_KEY)
     print('Pares:', manifest['n_pairs'])
+    print('Train:', manifest['train_pairs'], '| Test:', manifest['test_pairs'])
     print('SHA-256 del archivo de Drive:', manifest['input_sha256'])
-    print('Fold | train pares | validation pares | train ejemplos ↔ | validation ejemplos ↔')
-    for fold, n_val in enumerate(manifest['fold_sizes']):
-        n_train = manifest['n_pairs'] - n_val
-        print(f'{fold:4d} | {n_train:11d} | {n_val:16d} | {2*n_train:16d} | {2*n_val:21d}')
     print('Auditoría de repeticiones (no modifica los datos):')
     print(json.dumps(manifest['duplicates'], ensure_ascii=False, indent=2))
-    print('Primer par (el prompt se renderiza con la plantilla oficial al cargar el tokenizer):')
-    print(rows[0]['es'], '↔', rows[0]['pu'])
     """)
     add("markdown", """
     ## 7. Fijar el checkpoint base y guardar la configuración
 
     La primera ejecución resuelve la revisión de Hugging Face a un SHA y la conserva
-    para los cinco folds y reanudaciones. Cambiar datos, prompt, código o hiperparámetros
+    para este entrenamiento y sus reanudaciones. Cambiar datos, prompt, código o hiperparámetros
     exige un nombre de experimento nuevo. No se escribe el token en la configuración.
 
     Se descarga la plantilla del repositorio original de Google en la revisión fijada y
@@ -222,15 +209,15 @@ def build():
     model_revision = previous['model_revision'] if previous else HfApi().model_info(MODEL_ID).sha
     # Comprueba acceso a un archivo gated antes de iniciar una carga pesada.
     hf_hub_download(MODEL_ID, 'config.json', revision=model_revision)
-    import cv_template
-    importlib.reload(cv_template)
-    template_metadata = cv_template.prepare_template(MODEL_ID, model_revision, EXPERIMENT_DIR / 'template')
+    import translation_template
+    importlib.reload(translation_template)
+    template_metadata = translation_template.prepare_template(MODEL_ID, model_revision, EXPERIMENT_DIR / 'template')
     config = dict(
         model_id=MODEL_ID, model_revision=model_revision,
-        data_manifest_sha256=cv_data.digest(manifest), prompt_version=cv_data.PROMPT_VERSION,
+        data_manifest_sha256=data.digest(manifest), prompt_version=data.PROMPT_VERSION,
         template=template_metadata,
-        code_sha256={name: cv_data.digest((WORK / name).read_text(encoding='utf-8'))
-                     for name in ('cv_data.py', 'cv_template.py', 'train_fold.py', 'translate.py')},
+        code_sha256={name: data.digest((WORK / name).read_text(encoding='utf-8'))
+                     for name in ('data.py', 'translation_template.py', 'progress.py', 'train.py', 'translate.py')},
         seed=SEED, smoke_test=SMOKE_TEST, epochs=EPOCHS, learning_rate=LEARNING_RATE,
         lora_r=LORA_R, lora_alpha=LORA_ALPHA,
         gradient_accumulation_steps=GRADIENT_ACCUMULATION_STEPS,
@@ -238,137 +225,122 @@ def build():
     )
     if previous is not None and previous != config:
         raise ValueError('Configuración distinta. Cambia EXPERIMENT_NAME o restaura la configuración anterior.')
-    cv_data.write_json(config_path, config)
+    data.write_json(config_path, config)
     print('Modelo:', MODEL_ID, '| revisión:', model_revision)
     print('Configuración guardada sin credenciales.')
     print('Código de purépecha:', template_metadata['language_code'], '| pu ya usado por:', template_metadata['pu_already_used_by'])
     """)
     add("markdown", """
-    ## 8. Entrenar y evaluar
+    ## 8. Entrenar una vez y evaluar el test
 
-    Cada proceso carga la base en 4 bits NF4 con doble cuantización, crea un LoRA nuevo
-    y calcula la pérdida **solo sobre la traducción de salida**. No se truncan frases
-    silenciosamente: si una supera el contexto, se detiene antes de entrenar ese fold.
-    La pérdida de validación se registra por época y el modelo final usa las épocas
-    prefijadas; no se selecciona el mejor checkpoint con el fold externo.
+    Se carga la base en NF4 de 4 bits con doble cuantización y se crea un LoRA nuevo.
+    La pérdida se calcula solo sobre la traducción de salida. No se truncan frases:
+    si una supera el contexto, se detiene. El test no interviene en las épocas de
+    entrenamiento ni en la elección de checkpoints; se evalúa el adaptador final.
+    Al terminar se traducen todos los pares del test en ambas direcciones con greedy
+    decoding y se calculan BLEU y chrF++ de corpus por dirección.
 
-    Al final se traducen todos los pares de validación en ambas direcciones con greedy
-    decoding, y se calculan **chrF++ y BLEU separados por dirección**. La generación
-    completa puede tardar bastante en una T4. No se estima una duración sin medirla.
+    Checkpoints con optimizador cada 100 pasos en Drive, dos conservados. Al reconectar,
+    ejecuta el notebook con el mismo experimento: se reanuda el último checkpoint y se
+    reutilizan las traducciones ya guardadas. Un experimento completo se omite.
 
-    Checkpoints con estado de optimizador cada 100 pasos en Drive, dos conservados por
-    fold. Al reconectar, ejecuta el notebook con el mismo nombre: los folds completos
-    se omiten y los incompletos reanudan el último checkpoint. Se puede perder el trabajo
-    posterior al último checkpoint si Colab interrumpe. No hay publicación automática.
-
-    La salida de cada proceso se muestra en esta celda y se conserva en
-    `fold_N/process.log` (incluidos errores de importación). Si falla, el mensaje incluye
-    las últimas 40 líneas y la ruta del registro completo. Comparte ese error interno
-    para diagnosticar la causa; el código de salida por sí solo no la identifica.
-    Las barras se limitan a una actualización cada `PROGRESS_EVERY_SECONDS` (60 segundos
-    por defecto), tanto en pantalla como en Drive. Las métricas, advertencias, errores
-    y el final de cada barra se conservan. Esto reduce la salida; no evita los límites
-    de sesión de Colab. Puedes sustituir solo esta celda para reanudar el mismo experimento.
+    Se desactivan las barras por registro en el entrenador y se usa progreso temporizado
+    durante tokenización, entrenamiento y traducción. La celda también filtra barras de
+    dependencias, incluidas las anidadas con controles ANSI. Pantalla y `run/process.log`
+    reciben progreso cada `PROGRESS_EVERY_SECONDS`, además del inicio/final de etapa.
+    Advertencias y errores se conservan. El intervalo puede cambiarse al reanudar sin
+    modificar la identidad del experimento. Esto reduce salida; Colab aún puede desconectarse.
     """)
-    add("code", """
+    add("code", r"""
     from collections import deque
     from datetime import datetime, timezone
+    import math
+    import os
     import subprocess
     import sys
     import re
     import time
-    PROGRESS_EVERY_SECONDS = 60  # Cambia a 120 para mostrar progreso cada dos minutos.
-    if PROGRESS_EVERY_SECONDS < 0:
-        raise ValueError('PROGRESS_EVERY_SECONDS no puede ser negativo.')
-    progress_pattern = re.compile(r'\\s*\\d+%\\|.*\\|\\s*(\\d+)/(\\d+)\\s*\\[[^\\r\\n]*\\]\\s*')
-    selected_folds = [0] if SMOKE_TEST else RUN_FOLDS
-    if not selected_folds or any(type(f) is not int or f not in range(5) for f in selected_folds):
-        raise ValueError('RUN_FOLDS debe contener índices entre 0 y 4.')
-    for fold in dict.fromkeys(selected_folds):
-        print(f'Iniciando fold {fold} en proceso nuevo…', flush=True)
-        log_path = config_path.parent / f'fold_{fold}' / 'process.log'
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        tail = deque(maxlen=40)
-        last_progress_time = None
-        command = [sys.executable, '-u', str(WORK / 'train_fold.py'),
-                   '--config', str(config_path), '--fold', str(fold)]
-        with log_path.open('a', encoding='utf-8') as log:
-            log.write(f'\\n=== {datetime.now(timezone.utc).isoformat()} | fold {fold} ===\\n')
-            log.flush()
-            with subprocess.Popen(command, cwd=str(WORK), stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True, encoding='utf-8',
-                                  errors='replace', bufsize=1) as process:
-                try:
-                    for line in process.stdout:
-                        # Piped tqdm uses carriage returns; text mode yields a line per refresh.
-                        # Filter before printing AND writing to Drive, preserving diagnostics.
-                        if not line.strip():
+    if not math.isfinite(PROGRESS_EVERY_SECONDS) or PROGRESS_EVERY_SECONDS <= 0:
+        raise ValueError('PROGRESS_EVERY_SECONDS debe ser positivo y finito.')
+    ansi_pattern = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+    progress_pattern = re.compile(r'\s*(?:[^\r\n]*?:\s*)?\d+%\|.*\|\s*(\d+)/(\d+)\s*\[[^\r\n]*\]\s*')
+    print('Iniciando entrenamiento único y test en proceso nuevo…', flush=True)
+    log_path = config_path.parent / 'run' / 'process.log'
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    tail = deque(maxlen=40)
+    last_progress_time = None
+    command = [sys.executable, '-u', str(WORK / 'train.py'), '--config', str(config_path)]
+    child_env = dict(os.environ, PROGRESS_EVERY_SECONDS=str(PROGRESS_EVERY_SECONDS),
+                     HF_HUB_DISABLE_PROGRESS_BARS='1', HF_DATASETS_DISABLE_PROGRESS_BARS='1')
+    with log_path.open('a', encoding='utf-8') as log:
+        log.write(f'\n=== {datetime.now(timezone.utc).isoformat()} | single run ===\n')
+        log.flush()
+        with subprocess.Popen(command, cwd=str(WORK), env=child_env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, encoding='utf-8',
+                              errors='replace', bufsize=1) as process:
+            try:
+                for raw_line in process.stdout:
+                    line = ansi_pattern.sub('', raw_line)
+                    if not line.strip():
+                        continue
+                    progress = progress_pattern.fullmatch(line)
+                    if progress:
+                        now = time.monotonic()
+                        current, total = map(int, progress.groups())
+                        if (last_progress_time is not None and current < total
+                                and now - last_progress_time < PROGRESS_EVERY_SECONDS):
                             continue
-                        progress = progress_pattern.fullmatch(line)
-                        if progress:
-                            now = time.monotonic()
-                            current, total = map(int, progress.groups())
-                            if (last_progress_time is not None and current < total
-                                    and now - last_progress_time < PROGRESS_EVERY_SECONDS):
-                                continue
-                            last_progress_time = now
-                        print(line, end='', flush=True)
-                        log.write(line)
-                        log.flush()
-                        tail.append(line)
-                    returncode = process.wait()
-                except BaseException:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-                    raise
-        if returncode:
-            raise RuntimeError(
-                f'Fold {fold} terminó con código {returncode}. Registro: {log_path}\\n'
-                + 'Últimas líneas del proceso:\\n' + ''.join(tail))
-    print('Prueba corta terminada. Para CV completa: SMOKE_TEST=False y vuelve a ejecutar desde sección 3.'
-          if SMOKE_TEST else 'Folds seleccionados terminados.')
+                        last_progress_time = now
+                    print(line, end='', flush=True)
+                    log.write(line)
+                    log.flush()
+                    tail.append(line)
+                returncode = process.wait()
+            except BaseException:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                raise
+    if returncode:
+        raise RuntimeError(
+            f'El proceso terminó con código {returncode}. Registro: {log_path}\n'
+            + 'Últimas líneas del proceso:\n' + ''.join(tail))
+    print('Prueba corta terminada. Para el experimento completo: SMOKE_TEST=False y ejecuta desde sección 3.'
+          if SMOKE_TEST else 'Entrenamiento y test terminados.')
     """)
     add("markdown", """
-    ## 9. Resultados de validación cruzada
+    ## 9. Resultados del test reservado
 
-    Solo se agregan resultados cuando los cinco folds completos tienen todas las
-    predicciones esperadas. Se guardan media y desviación estándar entre folds, y
-    métricas de corpus sobre todas las predicciones fuera de entrenamiento (OOF).
-    Un corpus OOF y el promedio de BLEU por fold no son la misma estadística.
-
-    Los cinco adaptadores sirven para la evaluación. Para producir un único modelo
-    final, después se necesita un entrenamiento separado con todos los pares y los
-    hiperparámetros elegidos; no se mezclan pesos de los cinco adaptadores.
-    La revisión de traducciones por hablantes sigue siendo necesaria para valorar calidad.
+    Se comprueba que cada par del test tenga exactamente una predicción por dirección.
+    `summary.json` contiene BLEU y chrF++ de corpus con sus firmas SacreBLEU y conteo de
+    traducciones que alcanzaron el límite de tokens. No hay promedios entre folds.
+    El adaptador final está listo para inferencia; no hace falta otra corrida.
+    Usar estos resultados para ajustar hiperparámetros convierte el test en datos de
+    desarrollo. La revisión de traducciones por hablantes sigue siendo necesaria.
     """)
     add("code", """
     if SMOKE_TEST:
-        print('Prueba corta: no se genera un resumen de CV.')
+        print('Prueba corta: no se genera un resumen del test completo.')
     else:
-        missing = [f for f in range(5) if not (EXPERIMENT_DIR / f'fold_{f}' / 'metrics.json').exists()]
-        if missing:
-            print('Faltan folds:', missing, '| Ajusta RUN_FOLDS y ejecuta la sección 8.')
-        else:
-            summary = cv_data.summarize(EXPERIMENT_DIR)
-            print(json.dumps(summary, ensure_ascii=False, indent=2))
-            print('OOF:', EXPERIMENT_DIR / 'oof_predictions.jsonl')
-            print('Adaptadores:', EXPERIMENT_DIR / 'fold_0/adapter', '… fold_4/adapter')
+        summary = data.summarize(EXPERIMENT_DIR)
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        print('Predicciones:', EXPERIMENT_DIR / 'run' / 'predictions.jsonl')
+        print('Adaptador:', EXPERIMENT_DIR / 'run' / 'adapter')
     """)
     add("markdown", """
     ## 10. Probar un adaptador (opcional)
 
     Esta celda reutiliza el mismo prompt del entrenamiento. Actívala después de completar
-    un fold. Carga la base y el adaptador en otro proceso para liberar la memoria al salir.
+    el entrenamiento. Carga la base y el adaptador en otro proceso para liberar la memoria al salir.
     """)
     add("code", """
     TRY_TRANSLATION = False
     if TRY_TRANSLATION:
         subprocess.run([sys.executable, str(WORK / 'translate.py'),
-                        str(EXPERIMENT_DIR / 'fold_0' / 'adapter'),
+                        str(EXPERIMENT_DIR / 'run' / 'adapter'),
                         'es-pu', 'Buenos días'], check=True, cwd=str(WORK))
     """)
     add("markdown", """

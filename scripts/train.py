@@ -1,19 +1,19 @@
-"""Run ONE independent bidirectional QLoRA fold in a fresh Colab process."""
+"""Train one bidirectional QLoRA adapter and evaluate the held-out final 10%."""
 from __future__ import annotations
 
 import argparse
 import importlib.metadata
 import json
-import math
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
 
-from cv_data import (DIRECTIONS, PROMPT_VERSION, digest, examples, read_jsonl, read_progress,
-                     split_fold, tokenize_example, validate_predictions, write_json, write_jsonl)
-from cv_template import install_template, load_template
+from data import (PROMPT_VERSION, digest, examples, read_jsonl, read_progress,
+                  split_train_test, tokenize_example, score_predictions, write_json, write_jsonl)
+from translation_template import install_template, load_template
+from progress import PeriodicProgress, trainer_progress_callback
 
 
 def quantization_metadata(config):
@@ -29,18 +29,21 @@ def quantization_metadata(config):
     return json.loads(json.dumps(settings, default=encode_dtype, allow_nan=False))
 
 
-def run(config_path, fold):
+def run(config_path):
     # Unsloth must be imported BEFORE transformers, peft and trl.
     from unsloth import FastModel
     import torch
     from datasets import Dataset
-    from sacrebleu.metrics import BLEU, CHRF
     from transformers import DataCollatorForSeq2Seq, TrainerCallback, set_seed
+    from transformers.trainer_callback import PrinterCallback, ProgressCallback
     from transformers.trainer_utils import get_last_checkpoint
     from trl import SFTConfig, SFTTrainer
 
     config_path = Path(config_path).resolve()
     cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    progress = PeriodicProgress(float(os.environ.get("PROGRESS_EVERY_SECONDS", "60")))
+    from datasets.utils.logging import disable_progress_bar
+    disable_progress_bar()
     root = config_path.parent
     manifest = json.loads((root / "data" / "manifest.json").read_text(encoding="utf-8"))
     rows = read_jsonl(root / "data" / "pairs.jsonl")
@@ -51,39 +54,37 @@ def run(config_path, fold):
     for filename, expected_hash in cfg["code_sha256"].items():
         if digest(Path(__file__).with_name(filename).read_text(encoding="utf-8")) != expected_hash:
             raise ValueError("Cambió el código del experimento. Usa otra carpeta.")
-    if not 0 <= fold < manifest["n_folds"]:
-        raise ValueError("Fold fuera de rango.")
-    fold_dir = root / f"fold_{fold}"
-    fold_dir.mkdir(parents=True, exist_ok=True)
-    run_identity = {"config_sha256": digest(cfg), "fold": fold,
+    run_dir = root / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    run_identity = {"config_sha256": digest(cfg), "strategy": "ordered_90_10_holdout",
                     "worker_sha256": digest(Path(__file__).read_text(encoding="utf-8")),
-                    "data_code_sha256": digest(Path(__file__).with_name("cv_data.py").read_text(encoding="utf-8"))}
-    identity_path = fold_dir / "identity.json"
+                    "data_code_sha256": digest(Path(__file__).with_name("data.py").read_text(encoding="utf-8"))}
+    identity_path = run_dir / "identity.json"
     if identity_path.exists():
         if json.loads(identity_path.read_text(encoding="utf-8")) != run_identity:
             raise ValueError("El código o la configuración cambiaron. Usa otro experimento.")
     else:
         write_json(identity_path, run_identity)
-    if (fold_dir / "metrics.json").exists():
-        print(f"Fold {fold} ya completado; se conserva.", flush=True)
+    if (run_dir / "metrics.json").exists():
+        print("Entrenamiento y test ya completados; se conservan.", flush=True)
         return
     if not torch.cuda.is_available():
         raise RuntimeError("Se necesita una GPU CUDA; en Colab selecciona T4.")
     if not os.environ.get("HF_TOKEN"):
         raise RuntimeError("Falta el secreto HF_TOKEN. No lo escribas en una celda.")
     set_seed(cfg["seed"])
-    train_rows, val_rows = split_fold(rows, fold)
+    train_rows, test_rows = split_train_test(rows)
     if cfg["smoke_test"]:
-        train_rows, val_rows = train_rows[:16], val_rows[:4]
-    write_json(fold_dir / "split.json", {
+        train_rows, test_rows = train_rows[:16], test_rows[:4]
+    write_json(run_dir / "split.json", {
         "train_row_indices": [r["row_index"] for r in train_rows],
-        "validation_row_indices": [r["row_index"] for r in val_rows],
-        "train_pairs": len(train_rows), "validation_pairs": len(val_rows),
+        "test_row_indices": [r["row_index"] for r in test_rows],
+        "train_pairs": len(train_rows), "test_pairs": len(test_rows),
         "train_directional_examples": 2 * len(train_rows),
-        "validation_directional_examples": 2 * len(val_rows),
+        "test_directional_examples": 2 * len(test_rows),
     })
 
-    # Exact Google checkpoint, quantized on load. Never reuse another fold's adapter.
+    # Exact Google checkpoint, quantized on load; one fresh adapter for this experiment.
     model, processor = FastModel.from_pretrained(
         model_name=cfg["model_id"], revision=cfg["model_revision"],
         use_exact_model_name=True, max_seq_length=cfg["max_seq_length"],
@@ -121,10 +122,10 @@ def run(config_path, fold):
     model.config.use_cache = False
     model.print_trainable_parameters()
     train_examples = list(examples(train_rows, tokenizer, language_code))
-    val_examples = list(examples(val_rows, tokenizer, language_code))
-    train_tokens = [tokenize_example(e, tokenizer, cfg["max_seq_length"]) for e in train_examples]
-    val_tokens = [tokenize_example(e, tokenizer, cfg["max_seq_length"]) for e in val_examples]
-    for example in val_examples:
+    test_examples = list(examples(test_rows, tokenizer, language_code))
+    train_tokens = [tokenize_example(e, tokenizer, cfg["max_seq_length"])
+                    for e in progress.track(train_examples, "Tokenización train")]
+    for example in progress.track(test_examples, "Comprobación de contexto test"):
         prompt_len = len(tokenizer.encode(example["prompt"], add_special_tokens=False))
         if prompt_len + cfg["max_new_tokens"] > cfg["max_seq_length"]:
             raise ValueError(f"Fila {example['row_index']}: prompt + max_new_tokens supera el contexto. "
@@ -136,7 +137,7 @@ def run(config_path, fold):
         "unsloth", "unsloth_zoo", "torch", "transformers", "trl", "peft", "datasets",
         "bitsandbytes", "accelerate", "sacrebleu")}
     # Match the environment used by the last checkpoint instead of silently resuming after upgrades.
-    environment_path = fold_dir / "environment.json"
+    environment_path = run_dir / "environment.json"
     environment = {"packages": versions, "python": sys.version,
                    "gpu": torch.cuda.get_device_name(0), "cuda": torch.version.cuda,
                    "force_float32": os.environ.get("UNSLOTH_FORCE_FLOAT32", "0"),
@@ -144,25 +145,19 @@ def run(config_path, fold):
     if environment_path.exists():
         previous = json.loads(environment_path.read_text(encoding="utf-8"))
         if previous["packages"] != versions:
-            raise ValueError("Cambió el entorno de un fold incompleto. Restaura sus versiones o usa otra carpeta.")
+            raise ValueError("Cambió el entorno de un entrenamiento incompleto. Restaura sus versiones o usa otra carpeta.")
     write_json(environment_path, environment)
-    if not (fold_dir / "requirements-freeze.txt").exists():
+    if not (run_dir / "requirements-freeze.txt").exists():
         frozen = subprocess.check_output([sys.executable, "-m", "pip", "freeze"], text=True)
-        (fold_dir / "requirements-freeze.txt").write_text(frozen, encoding="utf-8")
-
-    class FiniteMetrics(TrainerCallback):
-        def on_log(self, args, state, control, logs=None, **kwargs):
-            for key, value in (logs or {}).items():
-                if isinstance(value, (int, float)) and not math.isfinite(value):
-                    raise FloatingPointError(f"Métrica no finita: {key}={value}")
+        (run_dir / "requirements-freeze.txt").write_text(frozen, encoding="utf-8")
 
     # Unsloth handles Gemma 3's special T4 precision path. Do not force BF16 on a T4.
     native_bf16 = torch.cuda.is_bf16_supported()
     force_float32 = os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "1"
     args = SFTConfig(
-        output_dir=str(fold_dir / "checkpoints"),
+        output_dir=str(run_dir / "checkpoints"),
         per_device_train_batch_size=1, gradient_accumulation_steps=cfg["gradient_accumulation_steps"],
-        per_device_eval_batch_size=1, num_train_epochs=cfg["epochs"],
+        num_train_epochs=cfg["epochs"],
         max_steps=2 if cfg["smoke_test"] else -1,
         learning_rate=cfg["learning_rate"], warmup_ratio=0.05,
         weight_decay=0.01, lr_scheduler_type="linear", optim="adamw_8bit",
@@ -170,9 +165,8 @@ def run(config_path, fold):
         bf16=native_bf16 and not force_float32,
         fp16=not native_bf16 and not force_float32,
         logging_steps=1 if cfg["smoke_test"] else 10, logging_nan_inf_filter=False,
-        eval_strategy="epoch", save_strategy="steps", save_steps=cfg["save_steps"],
+        eval_strategy="no", disable_tqdm=True, save_strategy="steps", save_steps=cfg["save_steps"],
         save_total_limit=2, save_only_model=False, load_best_model_at_end=False,
-        prediction_loss_only=True, eval_accumulation_steps=1,
         max_length=cfg["max_seq_length"], packing=False,
         dataset_kwargs={"skip_prepare_dataset": True},
         remove_unused_columns=False, dataloader_num_workers=0,
@@ -180,24 +174,25 @@ def run(config_path, fold):
     )
     trainer = SFTTrainer(
         model=model, processing_class=tokenizer, args=args,
-        train_dataset=Dataset.from_list(train_tokens), eval_dataset=Dataset.from_list(val_tokens),
+        train_dataset=Dataset.from_list(train_tokens),
         data_collator=DataCollatorForSeq2Seq(tokenizer=tokenizer, padding=True,
                                            label_pad_token_id=-100, pad_to_multiple_of=8),
-        callbacks=[FiniteMetrics()],
+        callbacks=[trainer_progress_callback(TrainerCallback, progress)],
     )
+    # disable_tqdm selects PrinterCallback in Transformers; remove both output callbacks.
+    # The timed callback is the only source of routine Trainer output.
+    trainer.remove_callback(PrinterCallback)
+    trainer.remove_callback(ProgressCallback)
     # Confirm that the trainer preserved prompt masking and response labels.
     first = trainer.train_dataset[0]
     if list(first["labels"]) != train_tokens[0]["labels"]:
         raise RuntimeError("El entrenador modificó la máscara de respuestas.")
-    checkpoint_dir = fold_dir / "checkpoints"
+    checkpoint_dir = run_dir / "checkpoints"
     checkpoint = get_last_checkpoint(str(checkpoint_dir)) if checkpoint_dir.exists() else None
     started = time.monotonic()
     torch.cuda.reset_peak_memory_stats()
     stats = trainer.train(resume_from_checkpoint=checkpoint)
-    validation = trainer.evaluate()
-    if not math.isfinite(validation["eval_loss"]):
-        raise FloatingPointError("Validation loss no finita.")
-    adapter_dir = fold_dir / "adapter"
+    adapter_dir = run_dir / "adapter"
     model.save_pretrained(str(adapter_dir))
     processor.save_pretrained(str(adapter_dir))
     # Save the same extended template for AutoTokenizer / AutoProcessor and our inference CLI.
@@ -211,7 +206,7 @@ def run(config_path, fold):
         "base_model": cfg["model_id"], "revision": cfg["model_revision"],
         "max_seq_length": cfg["max_seq_length"], "max_new_tokens": cfg["max_new_tokens"],
     })
-    for filename in ("cv_data.py", "cv_template.py", "translate.py"):
+    for filename in ("data.py", "translation_template.py", "translate.py"):
         (adapter_dir / filename).write_text(Path(__file__).with_name(filename).read_text(encoding="utf-8"),
                                            encoding="utf-8")
     # Save terminal training state so an interruption during generation need not retrain an epoch.
@@ -224,17 +219,18 @@ def run(config_path, fold):
     model.config.use_cache = True
     model.eval()
     eos_ids = list({tokenizer.convert_tokens_to_ids("<end_of_turn>"), tokenizer.eos_token_id} - {None})
-    partial_path = fold_dir / "predictions.partial.jsonl"
+    partial_path = run_dir / "predictions.partial.jsonl"
     predictions = read_progress(partial_path)
-    expected = {(e["row_index"], e["direction"]): e for e in val_examples}
+    expected = {(e["row_index"], e["direction"]): e for e in test_examples}
     completed = set()
     for prediction in predictions:
         key = (prediction["row_index"], prediction["direction"])
         if key not in expected or key in completed or prediction["reference"] != expected[key]["reference"]:
             raise ValueError("Predicciones parciales incompatibles o duplicadas.")
         completed.add(key)
+    progress.update("Traducción test", len(completed), len(test_examples), force=True)
     with partial_path.open("a", encoding="utf-8") as stream:
-        for index, example in enumerate(val_examples):
+        for example in test_examples:
             key = (example["row_index"], example["direction"])
             if key in completed:
                 continue
@@ -246,38 +242,28 @@ def run(config_path, fold):
                                            eos_token_id=eos_ids, pad_token_id=tokenizer.pad_token_id)
             tokens = generated[0, inputs["input_ids"].shape[1]:]
             prediction = {k: example[k] for k in ("row_index", "pair_id", "direction", "source", "reference")}
-            prediction.update(fold=fold, prediction=tokenizer.decode(tokens, skip_special_tokens=True).strip(),
+            prediction.update(split="test", prediction=tokenizer.decode(tokens, skip_special_tokens=True).strip(),
                               generated_tokens=len(tokens),
                               hit_token_limit=len(tokens) == cfg["max_new_tokens"] and int(tokens[-1]) not in eos_ids)
             predictions.append(prediction)
             stream.write(json.dumps(prediction, ensure_ascii=False) + "\n")
             stream.flush()
-            if (index + 1) % 50 == 0:
-                print(f"Fold {fold}: {index + 1}/{len(val_examples)} traducciones", flush=True)
-    validate_predictions(val_rows, predictions)
-    scores = {}
-    for direction in DIRECTIONS:
-        subset = [p for p in predictions if p["direction"] == direction]
-        hypotheses, references = [p["prediction"] for p in subset], [[p["reference"] for p in subset]]
-        chrf, bleu = CHRF(word_order=2), BLEU(tokenize="13a")
-        scores[direction] = {"n": len(subset), "chrf_pp": chrf.corpus_score(hypotheses, references).score,
-                             "bleu": bleu.corpus_score(hypotheses, references).score,
-                             "chrf_signature": str(chrf.get_signature()), "bleu_signature": str(bleu.get_signature()),
-                             "hit_token_limit": sum(p["hit_token_limit"] for p in subset)}
-    write_jsonl(fold_dir / "predictions.jsonl", predictions)
-    # This marker is written last. A failed or interrupted fold is never counted as complete.
-    metrics = {"fold": fold, "smoke_test": cfg["smoke_test"], "directions": scores,
-               "eval_loss": validation["eval_loss"], "train": stats.metrics,
+            progress.update("Traducción test", len(predictions), len(test_examples))
+    progress.update("Traducción test", len(predictions), len(test_examples), force=True)
+    scores = score_predictions(test_rows, predictions)
+    write_jsonl(run_dir / "predictions.jsonl", predictions)
+    # This marker is written last. A failed or interrupted run is never counted as complete.
+    metrics = {"strategy": "ordered_90_10_holdout", "smoke_test": cfg["smoke_test"], "directions": scores,
+               "train": stats.metrics,
                "elapsed_seconds_this_process": time.monotonic() - started,
                "peak_gpu_gb": torch.cuda.max_memory_reserved() / 1024**3,
                "identity": run_identity}
-    write_json(fold_dir / "metrics.json", metrics)
+    write_json(run_dir / "metrics.json", metrics)
     print(json.dumps(metrics, ensure_ascii=False, indent=2), flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
-    parser.add_argument("--fold", type=int, required=True)
     cli = parser.parse_args()
-    run(cli.config, cli.fold)
+    run(cli.config)

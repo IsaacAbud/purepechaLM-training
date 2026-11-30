@@ -6,7 +6,7 @@ import pytest
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from cv_template import extend_template
+from translation_template import extend_template
 
 ORIGINAL = '''{%- set languages = {"es": "Spanish", "en": "English"} -%}
 {{ bos_token }}
