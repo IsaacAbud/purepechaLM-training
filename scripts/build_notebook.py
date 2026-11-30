@@ -265,12 +265,22 @@ def build():
     `fold_N/process.log` (incluidos errores de importación). Si falla, el mensaje incluye
     las últimas 40 líneas y la ruta del registro completo. Comparte ese error interno
     para diagnosticar la causa; el código de salida por sí solo no la identifica.
+    Las barras se limitan a una actualización cada `PROGRESS_EVERY_SECONDS` (60 segundos
+    por defecto), tanto en pantalla como en Drive. Las métricas, advertencias, errores
+    y el final de cada barra se conservan. Esto reduce la salida; no evita los límites
+    de sesión de Colab. Puedes sustituir solo esta celda para reanudar el mismo experimento.
     """)
     add("code", """
     from collections import deque
     from datetime import datetime, timezone
     import subprocess
     import sys
+    import re
+    import time
+    PROGRESS_EVERY_SECONDS = 60  # Cambia a 120 para mostrar progreso cada dos minutos.
+    if PROGRESS_EVERY_SECONDS < 0:
+        raise ValueError('PROGRESS_EVERY_SECONDS no puede ser negativo.')
+    progress_pattern = re.compile(r'\\s*\\d+%\\|.*\\|\\s*(\\d+)/(\\d+)\\s*\\[[^\\r\\n]*\\]\\s*')
     selected_folds = [0] if SMOKE_TEST else RUN_FOLDS
     if not selected_folds or any(type(f) is not int or f not in range(5) for f in selected_folds):
         raise ValueError('RUN_FOLDS debe contener índices entre 0 y 4.')
@@ -279,6 +289,7 @@ def build():
         log_path = config_path.parent / f'fold_{fold}' / 'process.log'
         log_path.parent.mkdir(parents=True, exist_ok=True)
         tail = deque(maxlen=40)
+        last_progress_time = None
         command = [sys.executable, '-u', str(WORK / 'train_fold.py'),
                    '--config', str(config_path), '--fold', str(fold)]
         with log_path.open('a', encoding='utf-8') as log:
@@ -289,6 +300,18 @@ def build():
                                   errors='replace', bufsize=1) as process:
                 try:
                     for line in process.stdout:
+                        # Piped tqdm uses carriage returns; text mode yields a line per refresh.
+                        # Filter before printing AND writing to Drive, preserving diagnostics.
+                        if not line.strip():
+                            continue
+                        progress = progress_pattern.fullmatch(line)
+                        if progress:
+                            now = time.monotonic()
+                            current, total = map(int, progress.groups())
+                            if (last_progress_time is not None and current < total
+                                    and now - last_progress_time < PROGRESS_EVERY_SECONDS):
+                                continue
+                            last_progress_time = now
                         print(line, end='', flush=True)
                         log.write(line)
                         log.flush()

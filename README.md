@@ -152,6 +152,11 @@ Los checkpoints se escriben directamente en Drive para sobrevivir a un reinicio.
 
 Si la sección 8 falla, comparte el error interno que aparece en sus últimas líneas.
 La celda muestra stdout y stderr del proceso y los añade a `fold_N/process.log` en Drive.
+Las barras de progreso se muestran y escriben como máximo cada 60 segundos, además
+de su final. Ajusta `PROGRESS_EVERY_SECONDS` en la sección 8 (por ejemplo, 120 para
+dos minutos). Las métricas, advertencias y errores siguen pasando sin este filtro.
+Esto evita acumular una línea por ejemplo de evaluación y reduce escrituras a Drive;
+no garantiza una sesión nocturna ni amplía los límites de Colab.
 Un `CalledProcessError` con código 1 por sí solo no permite identificar la causa.
 Para diagnosticar una ejecución del notebook anterior, puedes sustituir solo la celda
 de ejecución de la sección 8 por la actual: no cambia el código ni la configuración
