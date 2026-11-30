@@ -124,7 +124,76 @@ evitar mezclar resultados. La carpeta nueva mantiene separados los antiguos fold
 Si falla la sección 8, su error incluye las últimas líneas y la ruta de `run/process.log`.
 El código de salida por sí solo no permite diagnosticar la causa.
 
-## Desarrollo local
+## Probar el modelo en Windows
+
+`scripts/translate_local.py` carga el modelo original en la **revisión guardada en el
+adaptador**, aplica PEFT y conserva la plantilla y el tokenizer del entrenamiento.
+No necesita Unsloth. CUDA utiliza NF4 con doble cuantización y BF16 si la GPU lo
+soporta; los módulos visuales se mantienen en CPU porque esta prueba solo traduce
+texto. La precisión y el motor de inferencia pueden producir diferencias respecto
+a la generación de Colab.
+
+En este equipo está preparado `.local/inference-cuda-venv` con Python 3.12. Reutiliza
+la instalación de PyTorch CUDA del entorno de Lab7 mediante un archivo `.pth` local;
+el entorno de Lab7 no se modifica. Para preparar otro equipo, crea un entorno,
+instala [PyTorch con CUDA](https://pytorch.org/get-started/locally/) y después
+`python -m pip install -r requirements-local.txt`. `--device cpu` carga FP32 sin
+cuantización, requiere mucha más RAM y resulta más lento.
+
+El ZIP del primer run está extraído en
+`.local/runs/translategemma4b_qlora_holdout90_10_v1/`. Contiene un **adaptador** de unos
+60 MB; también se necesitan los pesos del modelo base. La primera carga los descarga
+de Hugging Face. Acepta su licencia e inicia sesión sin escribir tokens en el código:
+
+```powershell
+& .\.local\inference-cuda-venv\Scripts\hf.exe auth login
+```
+
+Desde esta carpeta, abre una sesión que conserva el modelo cargado:
+
+```powershell
+.\probar-modelo.cmd
+.\probar-modelo.cmd --compare-base
+```
+
+En el programa, `/es-pu` selecciona español → purépecha; `/pu-es` selecciona
+purépecha → español; `/salir` termina. Usa frases cortas al empezar. El límite inicial
+es 128 tokens y se informa si se alcanza. Las pruebas quedan en
+`.local/analysis/holdout90_10_v1/manual_tests.jsonl`.
+
+También puedes ejecutar una sola prueba o revisar el acceso sin cargar los pesos:
+
+```powershell
+$adapter = '.local/runs/translategemma4b_qlora_holdout90_10_v1/run/adapter'
+$python = '.local/inference-cuda-venv/Scripts/python.exe'
+& $python scripts/translate_local.py $adapter --check
+& $python scripts/translate_local.py $adapter pu-es 'Uíchu' --max-new-tokens 64 --compare-base
+& $python scripts/translate_local.py $adapter es-pu 'Perro' --offline
+```
+
+`--compare-base` desactiva el adaptador para obtener una segunda salida con el mismo
+prompt y configuración. Esta comparación manual no sustituye evaluar el corpus
+completo. `--test-file casos.jsonl` admite varios registros con `direction`, `source`
+y `reference` opcional, conservando el modelo cargado. Se verificaron seis casos
+locales (12 salidas con/sin adaptador), sin conexión, con un máximo de 2.94 GiB de
+VRAM reservada por PyTorch. Se conserva explícitamente la distribución CUDA al
+añadir PEFT para evitar que vuelva a mover el lenguaje a CPU.
+
+La RTX 3050 Ti de este equipo tiene 4 GiB: el contexto y las generaciones
+largas pueden agotar VRAM. El programa no trunca entradas silenciosamente ni cambia
+automáticamente de modelo o precisión al fallar.
+
+Para recalcular métricas, revisar duplicados/distribución y generar un informe de
+un run terminado sin ejecutar código del ZIP:
+
+```powershell
+& $python scripts/analyze_run.py .local/runs/translategemma4b_qlora_holdout90_10_v1 --tokenizer-stats
+```
+
+Produce `analysis.txt`, `analysis.json`, `predictions_review.jsonl` y, si hay
+matplotlib, `training_loss.png` en `.local/analysis/holdout90_10_v1/`.
+
+## Comprobaciones del código
 
 ```powershell
 python -m pip install pytest jinja2 sacrebleu==2.5.1
