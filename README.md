@@ -4,7 +4,9 @@ El [notebook](nb/Gemma3_(4B).ipynb) entrena **un adaptador bidireccional españo
 purépecha** en Colab T4. Usa los primeros 90% de registros para entrenamiento
 y evalúa pérdida, BLEU y chrF++ en el último 10% después de cada época.
 Ese conjunto se usa para seguimiento de desarrollo, no como test independiente.
-La configuración anterior y las herramientas de inferencia local están conservadas
+La configuración previa (r/alpha 16/32, 3 épocas) está conservada en la rama
+`codex/config-r16-a32-3epochs-pre-embeddings`.
+La configuración inicial y las herramientas de inferencia local están conservadas
 en la rama `codex/baseline-holdout90-10-v1`.
 La versión anterior de cinco folds está conservada en la rama
 [`cross-validation`](https://github.com/IsaacAbud/purepechaLM-training/tree/cross-validation).
@@ -52,13 +54,14 @@ test pueden producir métricas optimistas. No se modifica el dataset solicitado.
 ## Entrenamiento y evaluación
 
 Se carga `google/translategemma-4b-it` con revisión SHA fijada y **NF4 de 4 bits con doble
-cuantización**. Se adaptan las capas de atención y MLP del lenguaje; la parte visual
+cuantización**. Se añaden adaptadores LoRA a atención, MLP, `lm_head` y `embed_tokens`;
+las matrices base permanecen congeladas. La parte visual
 permanece congelada. La pérdida solo supervisa la respuesta.
 
 | Ajuste inicial | Valor |
 |---|---:|
-| Rank / alpha / dropout | 16 / 32 / 0.05 |
-| Learning rate / épocas | 2e-4 / 3 |
+| Rank / alpha / dropout | 32 / 64 / 0.05 |
+| Learning rate / épocas | 2e-4 / 4 |
 | Batch por GPU / acumulación / efectivo | 1 / 16 / 16 |
 | Contexto / máximo de tokens generados | 2048 / 1024 |
 | Optimizador | AdamW de 8 bits |
@@ -69,7 +72,9 @@ Son parámetros iniciales ajustables. Unsloth gestiona la precisión de Gemma 3 
 no se fuerza BF16. Traducciones vacías, tokens de control, secuencias demasiado largas
 y métricas no finitas detienen la ejecución; no se truncan ejemplos silenciosamente.
 Se mantiene el batch efectivo de 16 para conservar margen de VRAM y una comparación
-clara con v1. El rank mayor y dropout pueden aumentar el coste de entrenamiento.
+clara con v1. El rank mayor, los adaptadores adicionales y dropout pueden aumentar el coste de entrenamiento.
+Los módulos se seleccionan por una expresión regular con sus rutas exactas para evitar
+que Unsloth convierta `lm_head` y `embed_tokens` en matrices completas entrenables.
 
 Se conserva la plantilla original de Google en la revisión fijada y solo se añade
 `pu` → `Purépecha` a su diccionario de idiomas. Si `pu` ya está ocupado, se usa
@@ -85,6 +90,8 @@ logits. Se conserva el adaptador de cada época, sus predicciones, firmas SacreB
 conteo de traducciones que alcanzan el límite. `run/epoch_metrics.json` y `summary.json`
 incluyen el historial. No hay early stopping ni selección automática: `run/adapter`
 contiene la última época, y las anteriores quedan en `run/epochs/`.
+En particular, el adaptador al terminar la tercera época queda en
+`run/epochs/epoch-003-step-*/adapter/` y se conserva al terminar la cuarta.
 
 El mismo conjunto se consulta durante desarrollo y deja de ser un test independiente.
 La revisión de traducciones por hablantes sigue siendo necesaria para valorar calidad.
@@ -101,7 +108,7 @@ Puedes cambiar el intervalo al reanudar sin alterar la identidad del experimento
 Esto reduce la salida; no garantiza que Colab no se desconecte.
 
 ```text
-MyDrive/purepechaLM-training/translategemma4b_qlora_holdout90_10_v2_epoch_eval/
+MyDrive/purepechaLM-training/translategemma4b_qlora_holdout90_10_v3_r32_embeddings/
   config.json                     # Configuración y revisión del modelo, sin secretos
   data/manifest.json              # Hash, corte 90/10, tamaños y auditoría
   data/pairs.jsonl                # Todas las filas con índice y conjunto
@@ -136,7 +143,7 @@ se guarda un checkpoint con optimizador y RNG. Si se interrumpe la evaluación, 
 recupera con esos mismos pesos antes de continuar el entrenamiento. Se restauran los
 estados aleatorios y el modo de entrenamiento después de evaluar. Un experimento completo
 se omite. Los cambios de datos, código, configuración o versiones se rechazan para
-evitar mezclar resultados. La carpeta v2 mantiene separado el entrenamiento v1 y los antiguos folds.
+evitar mezclar resultados. La carpeta v3 mantiene separados los experimentos v1, v2 y los antiguos folds.
 
 Si falla la sección 8, su error incluye las últimas líneas y la ruta de `run/process.log`.
 El código de salida por sí solo no permite diagnosticar la causa.

@@ -5,6 +5,7 @@ import argparse
 import importlib.metadata
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +17,36 @@ from data import (PROMPT_VERSION, digest, examples, read_jsonl,
 from translation_template import install_template, load_template
 from progress import PeriodicProgress, trainer_progress_callback
 from evaluation import epoch_trainer_class, recovery_callback
+
+
+def language_lora_targets(model, target_modules):
+    """Name text modules exactly; a regex avoids Unsloth's full-matrix redirect."""
+    modules = dict(model.named_modules())
+    embedding = model.get_input_embeddings()
+    head = model.get_output_embeddings()
+    embedding_name = next(name for name, module in modules.items() if module is embedding)
+    language_prefix = embedding_name.rsplit(".", 1)[0] + "."
+    names = [name for name, module in modules.items()
+             if name.rsplit(".", 1)[-1] in target_modules
+             and (name.startswith(language_prefix) or module is head)]
+    missing = set(target_modules) - {name.rsplit(".", 1)[-1] for name in names}
+    if missing:
+        raise ValueError(f"Módulos LoRA de lenguaje ausentes: {sorted(missing)}")
+    return "(?:" + "|".join(re.escape(name) for name in names) + ")"
+
+
+def enable_endpoint_lora(model):
+    """Unsloth's training preparation can freeze PEFT's embedding A/B matrices."""
+    for module in (model.get_input_embeddings(), model.get_output_embeddings()):
+        parameters = [(name, param) for name, param in module.named_parameters()
+                      if name.startswith(("lora_A.", "lora_B.", "lora_embedding_A.", "lora_embedding_B."))]
+        if len(parameters) < 2:
+            raise RuntimeError("Faltan adaptadores LoRA en embed_tokens o lm_head.")
+        for _, parameter in parameters:
+            parameter.requires_grad_(True)
+    if any(parameter.requires_grad and ".lora_" not in name
+           for name, parameter in model.named_parameters()):
+        raise RuntimeError("Se esperaba entrenar solo parámetros LoRA, sin matrices base completas.")
 
 
 def quantization_metadata(config):
@@ -115,10 +146,12 @@ def run(config_path):
     model = FastModel.get_peft_model(
         model, finetune_vision_layers=False, finetune_language_layers=True,
         finetune_attention_modules=True, finetune_mlp_modules=True,
+        target_modules=language_lora_targets(model, cfg["lora_target_modules"]),
         r=cfg["lora_r"], lora_alpha=cfg["lora_alpha"], lora_dropout=cfg["lora_dropout"],
         bias="none", random_state=cfg["seed"],
         use_gradient_checkpointing="unsloth",
     )
+    enable_endpoint_lora(model)
     for peft_config in model.peft_config.values():
         peft_config.revision = cfg["model_revision"]
     model.config.use_cache = False
@@ -159,7 +192,8 @@ def run(config_path):
     native_bf16 = torch.cuda.is_bf16_supported()
     force_float32 = os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "1"
     def save_adapter(directory):
-        model.save_pretrained(str(directory))
+        # Vocabulary and frozen base embeddings are unchanged; retain only LoRA weights.
+        model.save_pretrained(str(directory), save_embedding_layers=False)
         processor.save_pretrained(str(directory))
         tokenizer.save_pretrained(str(directory))
         (directory / "chat_template.jinja").write_text(template, encoding="utf-8")
@@ -179,7 +213,7 @@ def run(config_path):
         num_train_epochs=cfg["epochs"],
         max_steps=2 if cfg["smoke_test"] else -1,
         learning_rate=cfg["learning_rate"], warmup_ratio=0.05,
-        weight_decay=0.01, lr_scheduler_type="linear", optim="adamw_8bit",
+        weight_decay=0.01, lr_scheduler_type="linear", optim=cfg["optimizer"],
         seed=cfg["seed"], data_seed=cfg["seed"],
         bf16=native_bf16 and not force_float32,
         fp16=not native_bf16 and not force_float32,
@@ -205,6 +239,8 @@ def run(config_path):
                                            label_pad_token_id=-100, pad_to_multiple_of=8),
         callbacks=[trainer_progress_callback(TrainerCallback, progress)],
     )
+    # Keep embedding LoRA trainable after any Trainer initialization hooks, too.
+    enable_endpoint_lora(model)
     trainer.add_callback(recovery_callback(TrainerCallback, trainer))
     # disable_tqdm selects PrinterCallback in Transformers; remove both output callbacks.
     # The timed callback is the only source of routine Trainer output.

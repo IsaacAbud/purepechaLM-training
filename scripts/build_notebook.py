@@ -107,14 +107,16 @@ def build():
     sus resultados solo comprueban funcionamiento. Usa `SMOKE_TEST=False` para
     la ejecución completa. No se reutilizan los checkpoints de cross-validation.
     `PROGRESS_EVERY_SECONDS` controla la salida de todas las etapas (60 por defecto).
-    Configuración v2: rank 16, alpha 32, dropout 0.05, LR 2e-4, 3 épocas,
+    Configuración v3: rank 32, alpha 64, dropout 0.05, LR 2e-4, 4 épocas,
     batch 1 con acumulación de 16 (efectivo 16) y contexto 2048.
+    AdamW de 8 bits y LoRA en atención, MLP, `lm_head` y `embed_tokens`.
+    El adaptador de la tercera época se conserva aunque se complete la cuarta.
     Unsloth gestiona la precisión en T4. El dropout puede reducir la velocidad.
     """)
     add("code", """
     DATASET_PATH = Path('/content/drive/MyDrive/Purepecha-LM/master.jsonl')
     OUTPUT_BASE = Path('/content/drive/MyDrive/purepechaLM-training')
-    EXPERIMENT_NAME = 'translategemma4b_qlora_holdout90_10_v2_epoch_eval'
+    EXPERIMENT_NAME = 'translategemma4b_qlora_holdout90_10_v3_r32_embeddings'
     SMOKE_TEST = True
     PROGRESS_EVERY_SECONDS = 60
     SEED = 3407  # Solo entrenamiento; la división conserva el orden del archivo.
@@ -124,11 +126,14 @@ def build():
     PU_KEY = 'translation.pu'
     MAX_SEQ_LENGTH = 2048
     MAX_NEW_TOKENS = 1024
-    EPOCHS = 3
+    EPOCHS = 4
     LEARNING_RATE = 2e-4
-    LORA_R = 16
-    LORA_ALPHA = 32
+    LORA_R = 32
+    LORA_ALPHA = 64
     LORA_DROPOUT = 0.05
+    LORA_TARGET_MODULES = ['q_proj', 'k_proj', 'v_proj', 'o_proj',
+                           'gate_proj', 'up_proj', 'down_proj', 'lm_head', 'embed_tokens']
+    OPTIMIZER = 'adamw_8bit'
     EVALUATION_STRATEGY = 'epoch'
     GRADIENT_ACCUMULATION_STEPS = 16
     SAVE_STEPS = 100
@@ -225,6 +230,7 @@ def build():
                      for name in ('data.py', 'translation_template.py', 'progress.py', 'evaluation.py', 'train.py', 'translate.py')},
         seed=SEED, smoke_test=SMOKE_TEST, epochs=EPOCHS, learning_rate=LEARNING_RATE,
         lora_r=LORA_R, lora_alpha=LORA_ALPHA, lora_dropout=LORA_DROPOUT,
+        lora_target_modules=LORA_TARGET_MODULES, optimizer=OPTIMIZER,
         evaluation_strategy=EVALUATION_STRATEGY,
         gradient_accumulation_steps=GRADIENT_ACCUMULATION_STEPS,
         max_seq_length=MAX_SEQ_LENGTH, max_new_tokens=MAX_NEW_TOKENS, save_steps=SAVE_STEPS,
@@ -247,8 +253,9 @@ def build():
     El 10% se usa para seguimiento de desarrollo. No se modifica el dataset ni el corte.
 
     Checkpoints con optimizador cada 100 pasos y antes de cada evaluación, dos conservados.
-    Cada época guarda su adaptador y resultados en `run/epochs/`. Al reconectar con el
-    mismo experimento se recupera una evaluación interrumpida desde el checkpoint exacto
+    Cada época guarda su adaptador y resultados en `run/epochs/`, incluida la tercera
+    en `epoch-003-step-*/adapter/`; estos adaptadores no se rotan con los checkpoints.
+    Al reconectar con el mismo experimento se recupera una evaluación interrumpida desde el checkpoint exacto
     y sus traducciones parciales antes de continuar. El adaptador final queda en `run/adapter`.
     La generación final reutiliza los resultados de la última época. Un experimento completo se omite.
 
